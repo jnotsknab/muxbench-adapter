@@ -6,13 +6,14 @@ status: operational guide
 
 # Mux Terminal-Bench Server Setup
 
-> Recommended: rent a 128 GB Ryzen 9 7950X/9950X bare-metal host; it gives predictable, non-shared CPU performance and comfortably runs 3–4 Terminal-Bench containers concurrently.
+> Recommended: use a disposable **hourly-billed bare-metal** server and destroy it immediately after each benchmark campaign. This avoids a monthly commitment while retaining predictable, non-shared CPU performance.
 
 ## TL;DR
 
-- Use **bare metal**, not a burstable/shared vCPU VM. Terminal-Bench mixes builds, emulation, compilation, and long tool runs; noisy-neighbor or CPU-credit throttling invalidates timing comparisons.
-- Target **16 modern high-clock cores, 128 GB RAM, 2 TB NVMe, Ubuntu 24.04, and Docker Engine**. 64 GB is the floor, but 128 GB provides useful headroom for 4 concurrent 6 GB trials plus Docker/cache overhead.
-- The pragmatic current recommendation is **HOSTKEY’s AMD Ryzen 7950X** offer: 16 cores, 128 GB RAM, 2×1.92 TB NVMe, 1 Gbps / 50 TB, advertised at **€129/month**. It has IPMI and a USA location option.
+- Use **hourly bare metal**, not a burstable/shared-vCPU VM. Terminal-Bench mixes builds, emulation, compilation, and long tool runs; noisy-neighbor or CPU-credit throttling adds benchmark noise.
+- **Latitude.sh `f4.metal.small` is the current cost-first recommendation:** advertised at **$0.40/hour** for 12 high-frequency cores, 96 GB RAM, and NVMe. That is enough for 3 concurrent trials and avoids hundreds of dollars up front.
+- A nine-task k=1 smoke run should cost only a few dollars of host time; a nine-task k=5 run should remain in the low tens of dollars. The model/API spend will likely dominate.
+- **Stopping is not enough.** Copy results off the machine, then **destroy/delete** the server. A stopped bare-metal allocation still incurs hourly charges.
 - Keep secrets in `~/.config/muxbench/env` (mode 600); do not commit them. Use this repo’s `run_muxbench.sh` from a local clone.
 
 ## 1. Pick a server
@@ -21,22 +22,34 @@ status: operational guide
 
 | Component | Minimum | Recommended | Why |
 |---|---:|---:|---|
-| CPU | 16 modern physical cores | Ryzen 9 7950X/9950X or EPYC 4005+ | High single-thread performance matters for builds; 16 cores supports 3–4 isolated trials without heavy contention. |
-| RAM | 64 GB | **128 GB** | The current baseline caps each trial at 6144 MB. Three trials are safe in 64 GB; four trials plus Docker and build cache are safer in 128 GB. |
+| CPU | 8 modern physical cores | **12+ high-frequency physical cores** | High single-thread performance matters for builds; 12 cores supports 3 isolated trials without heavy contention. |
+| RAM | 64 GB | **96 GB hourly sweet spot** | The current baseline caps each trial at 6144 MB. Three trials are safe in 64 GB; 96 GB gives room for 3–4 trials, Docker, and build cache without paying for a 128 GB monthly host. |
 | Storage | 1 TB NVMe | 2 TB NVMe | Task images, package caches, Harbor artifacts, and retained job logs grow quickly. |
 | Network | 1 Gbps | 1 Gbps+ with 20+ TB transfer | Needed primarily for image pulls and the engine tarball. |
 | OS | Ubuntu 24.04 LTS | Ubuntu 24.04 LTS | Native Linux avoids WSL’s nested-container overhead. |
 
-### Shortlist — verify live inventory and checkout price before ordering
+### Hourly-only shortlist — verify current inventory and the displayed hourly price before deploying
 
-| Service | Candidate / evidence | Why consider it | Caution |
-|---|---|---|---|
-| **HOSTKEY — recommended** | [Ryzen 7950X offer](https://hostkey.com/dedicated-servers/ultra-fast/): 16 cores @ 4.5 GHz, **128 GB RAM**, 2×1.92 TB U.2 NVMe, 1 Gbps / 50 TB, **€129/mo** advertised; IPMI; USA and European locations. | Strong per-core performance, enough RAM for 4-way concurrency, clear monthly deal, full remote console. | Confirm the specific offer is in stock in the desired region and whether traffic/location terms changed. |
-| **Hetzner AX102** | [AX server matrix](https://docs.hetzner.com/robot/dedicated-server/server-lines/ax-server/): Ryzen 9 7950X3D, **128 GB DDR5**, 2×1.92 TB datacenter NVMe. | Excellent hardware and mature rescue/VNC/root workflow. | 2026 pricing/availability changed materially; check Robot checkout or Server Auction rather than relying on old price references. |
-| **OVHcloud Advance / Scale 2026** | [Bare Metal 2026 announcement](https://corporate.ovhcloud.com/en/newsroom/news/ovhcloud-bare-metal-2026-amd/): Advance uses EPYC 4005 up to 16c/32t; Scale uses EPYC 9005; US availability; 1–5 Gbps public bandwidth depending on model. | Large provider, US locations, predictable dedicated infrastructure, DDoS/network operations. | Choose a 64 GB+ configuration explicitly and verify exact RAM/price in the regional configurator. |
-| **phoenixNAP Bare Metal Cloud** | [Dedicated/BMC page](https://phoenixnap.com/dedicated-servers): single-tenant non-virtualized instances, API/CLI/IPMI, hourly or monthly billing, US locations. | Best if you want API-driven short-lived capacity and fast teardown after a campaign. | Its catalogue is Intel-led; validate core generation, RAM, and current hourly price before committing. |
+| Service | Candidate / evidence | Expected host cost | Why consider it | Caveat |
+|---|---|---:|---|---|
+| **Latitude.sh — recommended** | [`f4.metal.small`](https://www.latitude.sh/blog/equinix-metal-sunset-how-to-reduce-the-migration-burden): **12 cores, 96 GB RAM**, fast NVMe, advertised **$0.40/hr**. | $0.40/hr | True bare metal; enough headroom for 3 concurrent trials; low-risk cost to prove the workflow before a complete run. | Verify the plan is available in your selected region and the portal still shows on-demand $0.40/hr. The cited price is provider-published, but inventory and regional rates can change. |
+| **Latitude.sh — lower-cost smoke option** | [`m4.metal.small`](https://www.latitude.sh/blog/a-small-giant-m4-small-is-the-server-you-didnt-know-you-needed): AMD EPYC 4244P, **6 cores / 64 GB DDR5**, dual 960 GB NVMe; pricing starts at $0.18/hr only under long-term commitments. | Check portal | Meets the 64 GB floor and is useful for a one- or two-concurrency validation. | The published $0.18/hr is explicitly a long-term-commitment floor, so do **not** assume that is its on-demand rate. |
+| **phoenixNAP Bare Metal Cloud** | [BMC billing](https://phoenixnap.com/kb/phoenixnap-bare-metal-cloud-billing-models): non-virtualized physical servers, hourly billing, no prepaid commitment; [Xeon 6 P-core line](https://phoenixnap.com/bare-metal-cloud/intel-xeon-6-p-core) is advertised from $1.75/hr. | From $1.75/hr | Fast API/CLI/WebUI deployment, 100% dedicated hardware, 3–10 minute advertised provisioning, and 64 GB+ instance choices. | The public page does not expose every SKU’s RAM/price without the portal; select a 64–96 GB+ SKU and confirm the exact hourly rate before deploying. |
+| **Vultr Bare Metal** | [Billing policy](https://docs.vultr.com/support/platform/billing/how-am-i-billed-for-my-servers): Bare Metal is hourly, one-hour minimum; plans are visible in its portal/CLI. | Check portal | Broad regions and straightforward create/destroy lifecycle. | Current 64 GB plan inventory/pricing is region-specific; stopped servers continue billing, so destroy rather than power off. |
 
 **Do not choose** a provider that only promises “vCPUs,” “burstable CPU,” or “shared CPU” for the canonical result. A server can still thermally throttle under sustained load; select a dedicated physical machine and run the acceptance test below before launching k=5.
+
+### Budget before launch
+
+The goal is to pay only for active use, not a standing monthly server. At the $0.40/hr Latitude reference point:
+
+| Campaign | Typical host time (estimate) | Host cost estimate |
+|---|---:|---:|
+| Provision + setup + 9-task k=1 smoke | 2–4 hours | **$0.80–$1.60** |
+| Nine tasks, k=5 (45 trials), 3-way concurrency | 3–8 hours | **$1.20–$3.20** |
+| Full 89-task k=5 campaign, 3-way concurrency | 25–40 hours | **$10–$16** |
+
+These are host-only planning estimates derived from the official 551-second average trial duration and include setup/stragglers conservatively; task mix, model latency, image pulls, and retry behavior can move them materially. The model/API cost remains separate.
 
 ## 2. Provision and secure Ubuntu
 
@@ -119,7 +132,7 @@ Set the actual API key and endpoint in that file. The endpoint must be reachable
 ## 5. Confirm the machine before spending on a run
 
 ```bash
-# Expected: 16+ CPUs, ~64 GB minimum (128 GB preferred), local NVMe storage.
+# Expected: 8+ CPUs, ~64 GB minimum (96 GB preferred), local NVMe storage.
 nproc
 free -h
 lsblk -o NAME,SIZE,TYPE,MODEL
@@ -135,7 +148,7 @@ sudo apt install -y stress-ng
 stress-ng --cpu "$(nproc)" --cpu-method matrixprod --timeout 600s --metrics-brief
 ```
 
-If the host reports significantly fewer CPUs or less memory than ordered, or clocks collapse under this test, open a provider ticket before benchmarking. For the actual benchmark, begin with 3 concurrent trials; raise to 4 only after observing stable RAM, CPU, and Docker behavior.
+If the host reports significantly fewer CPUs or less memory than ordered, or clocks collapse under this test, destroy it and choose a different SKU/provider before benchmarking. For the actual benchmark, begin with 3 concurrent trials; raise to 4 only after observing stable RAM, CPU, and Docker behavior.
 
 ## 6. Run Terminal-Bench
 
@@ -195,12 +208,34 @@ tail -F ~/jobs/<job-id>/job.log
 
 - Preserve each completed `~/jobs/<job-id>/` directory; it is the evidence for score, failures, and trajectories.
 - Do not resume/patch a job intended as a public canonical comparison. Use a new job after changing adapter, prompt, model route, resource limits, or retry policy.
-- To stop safely, use Ctrl-C in the `tmux` session and let Harbor clean up. Avoid rebooting the host or killing Docker indiscriminately.
+- To stop a run, use Ctrl-C in the `tmux` session and let Harbor clean up. Avoid rebooting the host or killing Docker indiscriminately.
+
+## 8. Mandatory teardown — this is what stops hourly billing
+
+A powered-off bare-metal server still reserves physical hardware. **Do not merely stop or shut it down.** When the job is complete:
+
+```bash
+# 1. Copy the complete evidence directory to durable storage.
+rsync -aH --info=progress2 ~/jobs/ \
+  <your-nas-or-tailscale-target>:/path/to/muxbench-jobs/<campaign-id>/
+
+# 2. Verify before deleting the host.
+du -sh ~/jobs
+# Compare size/file count with the remote copy.
+```
+
+Then use the provider portal/API to **destroy/delete** the bare-metal instance, and confirm it no longer appears as allocated in the billing page:
+
+- [Vultr documents](https://docs.vultr.com/support/platform/billing/do-stopped-bare-metal-servers-incur-charges) that stopped bare-metal instances continue billing until they are destroyed.
+- [phoenixNAP documents](https://phoenixnap.com/kb/phoenixnap-bare-metal-cloud-billing-models) the same rule: hourly billing ends only when the server is deleted.
+
+Treat the host as disposable. A fresh server should be able to clone this repo, create `~/.config/muxbench/env`, install Harbor/Docker, and start a job in roughly 30 minutes. Keep the deploy key read-only and scoped to this one repository.
 
 ## Sources
 
-- [HOSTKEY Ryzen dedicated servers](https://hostkey.com/dedicated-servers/ultra-fast/) — accessed 2026-07-17.
-- [Hetzner AX server configurations](https://docs.hetzner.com/robot/dedicated-server/server-lines/ax-server/) — accessed 2026-07-17.
-- [Hetzner dedicated-server/RAM standardization FAQ](https://docs.hetzner.com/general/infrastructure-and-availability/faq-standardization-and-price-adjustment/) — accessed 2026-07-17.
-- [OVHcloud Bare Metal 2026 AMD line-up](https://corporate.ovhcloud.com/en/newsroom/news/ovhcloud-bare-metal-2026-amd/) — accessed 2026-07-17.
-- [phoenixNAP dedicated and Bare Metal Cloud overview](https://phoenixnap.com/dedicated-servers) — accessed 2026-07-17.
+- [Latitude.sh f4.metal.small on-demand pricing/example](https://www.latitude.sh/blog/equinix-metal-sunset-how-to-reduce-the-migration-burden) — accessed 2026-07-17.
+- [Latitude.sh m4.metal.small specifications and long-term pricing caveat](https://www.latitude.sh/blog/a-small-giant-m4-small-is-the-server-you-didnt-know-you-needed) — accessed 2026-07-17.
+- [phoenixNAP Bare Metal Cloud billing models](https://phoenixnap.com/kb/phoenixnap-bare-metal-cloud-billing-models) — accessed 2026-07-17.
+- [phoenixNAP Xeon 6 P-core bare metal](https://phoenixnap.com/bare-metal-cloud/intel-xeon-6-p-core) — accessed 2026-07-17.
+- [Vultr hourly billing policy](https://docs.vultr.com/support/platform/billing/how-am-i-billed-for-my-servers) — accessed 2026-07-17.
+- [Vultr stopped bare-metal billing policy](https://docs.vultr.com/support/platform/billing/do-stopped-bare-metal-servers-incur-charges) — accessed 2026-07-17.
