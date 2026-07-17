@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+
+# Local environment and credentials
+.env
+.env.*
+*.env
+secrets/
+credentials/
+
+# Benchmark outputs, logs, caches, and downloaded artifacts
+jobs/
+logs/
+*.log
+harbor-cache/
+tmp/
+mirror/
+*.tar.gz
+*.tar
+*.gz
+
+# Local/editor/OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Historical local snapshots are intentionally not versioned
+*.bak.*
+*.bak
