@@ -9,6 +9,7 @@ venv/
 # Local environment and credentials
 .env
 .env.*
+!.env.example
 *.env
 secrets/
 credentials/

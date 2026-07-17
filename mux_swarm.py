@@ -27,24 +27,34 @@ which would wedge a headless container run. Multi-agent lift is measured via
 baseline vs --ak sub=true vs --ak psub=true.
 """
 
+import asyncio
+import contextlib
 import json
 import os
 import re
 import shlex
+from datetime import datetime, timezone
 from pathlib import Path
+from time import monotonic
 try:
     import tomllib  # py3.11+ (Harbor venv is 3.13)
 except Exception:  # pragma: no cover
     tomllib = None
-from typing import override
+from typing import Any, override
 
-from harbor.agents.installed.base import (
-    BaseInstalledAgent,
-    CliFlag,
-    with_prompt_template,
-)
+from harbor.agents.installed.base import BaseInstalledAgent, CliFlag
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+from harbor.models.trajectories import (
+    Agent,
+    FinalMetrics,
+    Observation,
+    ObservationResult,
+    Step,
+    ToolCall,
+    Trajectory,
+)
+from harbor.utils.trajectory_utils import format_trajectory_json
 
 # Pinned to a fixed release tag (was releases/latest) so every trial in a run
 # gets the IDENTICAL binary - reproducibility + no mid-run drift if a new
@@ -207,6 +217,271 @@ if reasons:
     print("Mux run validation failed: " + " | ".join(reasons), file=sys.stderr)
     raise SystemExit(75)
 """
+
+# ATIF trajectory support ----------------------------------------------------
+#
+# Harbor's Trajectory pane (the same pane shown for the official Claude Code
+# adapter) reads /logs/agent/trajectory.json while a trial is in progress and
+# polls it. Mux already emits a complete structured event stream on --stdio;
+# this adapter turns that stream into ATIF snapshots without changing the Mux
+# command, its stdin/stdout contract, or the raw mux-ndjson.log used by the
+# validator. The raw log remains the forensic source of truth; the ATIF file is
+# a clean, viewer-oriented representation of prose plus expandable tool calls.
+MUX_TRAJECTORY_NAME = "trajectory.json"
+# The raw NDJSON log preserves every byte. The trajectory is intentionally
+# bounded so a verbose command cannot make repeated live snapshots compete with
+# the agent for disk/CPU on deadline-sensitive benchmark tasks.
+MUX_TRAJECTORY_RESULT_LIMIT = 12_000
+MUX_TRAJECTORY_SNAPSHOT_INTERVAL_SECONDS = 0.75
+
+
+def _trajectory_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _trajectory_tool_name(name: str) -> str:
+    """Map internal Mux tool ids to concise Harbor trajectory labels."""
+    names = {
+        "execute_command_async": "Bash",
+        "repl_shell_exec": "Python",
+        "wait_job_progress": "Wait",
+        "wait_python_progress": "Wait",
+        "check_job_status": "Job status",
+        "check_python_status": "Python status",
+        "install_package_async": "Install package",
+        "send_command_input": "Process input",
+        "send_python_input": "Python input",
+        "Filesystem_read_text_file": "Read file",
+        "Filesystem_write_file": "Write file",
+        "Filesystem_edit_file": "Edit file",
+        "Filesystem_list_directory": "List directory",
+        "Filesystem_create_directory": "Create directory",
+        "Filesystem_move_file": "Move file",
+        "analyze_image": "Analyze image",
+        "list_skills": "List skills",
+        "read_skill": "Read skill",
+    }
+    return names.get(name, name.replace("_", " ").strip() or "Tool")
+
+
+def _trajectory_tool_arguments(tool: str, result: str) -> dict[str, Any]:
+    """Recover the human-useful invocation detail carried by Mux tool results."""
+    arguments: dict[str, Any] = {}
+    job_match = re.search(r"Job ID:\s*([^\n\r]+)", result)
+    if job_match:
+        arguments["job_id"] = job_match.group(1).strip()
+    if tool == "execute_command_async":
+        match = re.search(r"(?:^|\n)Command:\s*(.*?)(?:\n\n|\nUse |$)", result, re.S)
+        if match:
+            arguments["command"] = match.group(1).strip()
+    if tool in {"wait_python_progress", "check_python_status", "send_python_input"}:
+        arguments["worker"] = "python"
+    return arguments
+
+
+def _clean_trajectory_result(result: Any) -> str:
+    """Keep the trajectory readable; raw NDJSON always retains full output."""
+    text = "" if result is None else str(result).replace("\x00", "")
+    if len(text) <= MUX_TRAJECTORY_RESULT_LIMIT:
+        return text
+    omitted = len(text) - MUX_TRAJECTORY_RESULT_LIMIT
+    return (
+        text[:MUX_TRAJECTORY_RESULT_LIMIT]
+        + f"\n\n[trajectory view truncated {omitted:,} characters; "
+        "see mux-ndjson.log for the complete raw event]"
+    )
+
+
+def _format_trajectory_tool_result(tool: str, result: Any) -> str:
+    """Make common Mux tool results as scannable as Claude's ATIF output."""
+    text = _clean_trajectory_result(result)
+    if tool == "execute_command_async":
+        arguments = _trajectory_tool_arguments(tool, text)
+        status = re.search(r"(?:^|\n)Status:\s*([^\n\r]+)", text)
+        parts = []
+        if job_id := arguments.get("job_id"):
+            parts.append(f"[job_id] {job_id}")
+        if status:
+            parts.append(f"[status] {status.group(1).strip()}")
+        if command := arguments.get("command"):
+            parts.append(f"[command]\n{command}")
+        return "\n\n".join(parts) if parts else text
+    if tool in {"wait_job_progress", "check_job_status", "wait_python_progress", "check_python_status"}:
+        arguments = _trajectory_tool_arguments(tool, text)
+        status = re.search(r"(?:^|\n)Status:\s*([^\n\r]+)", text)
+        stdout = re.search(r"--- STDOUT(?: \(new\))? ---\n(.*?)(?=\n--- STDERR|$)", text, re.S)
+        stderr = re.search(r"--- STDERR(?: \(new\))? ---\n(.*)$", text, re.S)
+        parts = []
+        if job_id := arguments.get("job_id"):
+            parts.append(f"[job_id] {job_id}")
+        if status:
+            parts.append(f"[status] {status.group(1).strip()}")
+        if stdout and stdout.group(1).strip():
+            parts.append(f"[stdout]\n{stdout.group(1).strip()}")
+        if stderr and stderr.group(1).strip():
+            parts.append(f"[stderr]\n{stderr.group(1).strip()}")
+        return "\n\n".join(parts) if parts else text
+    return text
+
+
+class _MuxTrajectoryBuilder:
+    """Incrementally convert Mux stdio NDJSON into Harbor's ATIF format.
+
+    The viewer renders one ATIF agent step as clean Markdown prose followed by
+    expandable tool blocks, exactly the primitive used by Claude Code's Harbor
+    adapter. Mux emits tool *results* rather than a separate call event on some
+    paths, so a result synthesizes its corresponding ATIF ToolCall.
+    """
+
+    def __init__(self, instruction: str, model_name: str, agent_version: str):
+        self._model_name = model_name
+        self._agent_version = agent_version
+        self._steps: list[Step] = [
+            Step(
+                step_id=1,
+                timestamp=_trajectory_timestamp(),
+                source="user",
+                message=instruction,
+            )
+        ]
+        self._next_step_id = 2
+        self._stream_step: Step | None = None
+        self._last_agent_step: Step | None = None
+        self._last_step_had_tool = False
+        self._pending_stream_after_tool = False
+        self._event_index = 0
+        self._total_tokens: int | None = None
+        self._cached_tokens: int | None = None
+
+    def _add_agent_step(self, message: str = "", *, llm_call_count: int = 1) -> Step:
+        step = Step(
+            step_id=self._next_step_id,
+            timestamp=_trajectory_timestamp(),
+            source="agent",
+            model_name=self._model_name,
+            message=message,
+            llm_call_count=llm_call_count,
+        )
+        self._next_step_id += 1
+        self._steps.append(step)
+        self._last_agent_step = step
+        self._last_step_had_tool = False
+        return step
+
+    def _add_system_step(self, message: str) -> None:
+        if not message:
+            return
+        self._steps.append(
+            Step(
+                step_id=self._next_step_id,
+                timestamp=_trajectory_timestamp(),
+                source="system",
+                message=message,
+            )
+        )
+        self._next_step_id += 1
+
+    def consume_line(self, raw_line: str) -> bool:
+        try:
+            event = json.loads(raw_line)
+        except (TypeError, json.JSONDecodeError):
+            return False
+        if not isinstance(event, dict):
+            return False
+        self.consume_event(event)
+        return True
+
+    def consume_event(self, event: dict[str, Any]) -> None:
+        self._event_index += 1
+        event_type = str(event.get("type", ""))
+
+        if event_type == "stream":
+            text = event.get("text")
+            if not isinstance(text, str) or not text:
+                return
+            if self._stream_step is None:
+                # A new prose message after a tool result is a new model turn;
+                # never append it to the prior turn's already-rendered tool card.
+                if self._pending_stream_after_tool:
+                    self._stream_step = self._add_agent_step()
+                    self._pending_stream_after_tool = False
+                elif self._last_agent_step is None:
+                    self._stream_step = self._add_agent_step()
+                else:
+                    self._stream_step = self._last_agent_step
+            self._stream_step.message = str(self._stream_step.message) + text
+            return
+
+        if event_type == "stream_end":
+            self._stream_step = None
+            return
+
+        if event_type in {"tool_result", "function_result"}:
+            tool = str(event.get("tool") or "Tool")
+            # Attach a tool result to immediately preceding prose. Consecutive
+            # result-only events form discrete deterministic steps, preventing a
+            # giant unrelated tool pile in the viewer.
+            if self._last_agent_step is None or self._last_step_had_tool:
+                target = self._add_agent_step(llm_call_count=0)
+            else:
+                target = self._last_agent_step
+            raw_result = event.get("result", event.get("output", event.get("content", "")))
+            result = _format_trajectory_tool_result(tool, raw_result)
+            call_id = f"mux-{self._event_index}"
+            call = ToolCall(
+                tool_call_id=call_id,
+                function_name=_trajectory_tool_name(tool),
+                arguments=_trajectory_tool_arguments(tool, result),
+                extra={"mux_tool": tool},
+            )
+            target.tool_calls = [*(target.tool_calls or []), call]
+            prior_results = list(target.observation.results) if target.observation else []
+            prior_results.append(ObservationResult(source_call_id=call_id, content=result))
+            target.observation = Observation(results=prior_results)
+            self._last_step_had_tool = True
+            self._pending_stream_after_tool = True
+            self._stream_step = None
+            return
+
+        if event_type == "error":
+            self._add_system_step(f"**Mux error**\n\n{event.get('message', 'Unknown error')}")
+            return
+
+        if event_type == "debug":
+            message = str(event.get("message", ""))
+            match = re.search(r"Total Tokens: ([\d,]+) - Cached Tokens: ([\d,]+)", message)
+            if match:
+                self._total_tokens = int(match.group(1).replace(",", ""))
+                self._cached_tokens = int(match.group(2).replace(",", ""))
+            return
+
+        if event_type == "agent_turn_end":
+            self._stream_step = None
+
+    def trajectory(self) -> Trajectory:
+        return Trajectory(
+            schema_version="ATIF-v1.7",
+            session_id="mux-stdio",
+            agent=Agent(
+                name="mux-swarm",
+                version=self._agent_version,
+                model_name=self._model_name,
+                extra={"event_source": "mux-ndjson.log"},
+            ),
+            steps=self._steps,
+            final_metrics=FinalMetrics(
+                total_prompt_tokens=self._total_tokens,
+                total_cached_tokens=self._cached_tokens,
+                total_steps=len(self._steps),
+                extra={
+                    "token_accounting": (
+                        "Mux total is session-cumulative provider token usage; "
+                        "output tokens are not emitted separately on stdio."
+                    )
+                },
+            ),
+        )
+
 
 # Known OpenAI-compatible endpoints per provider prefix (harbor -m provider/model).
 PROVIDER_ENDPOINTS = {
@@ -378,6 +653,10 @@ class MuxSwarmAgent(BaseInstalledAgent):
     Completion contract: the mux process exits when the goal finishes; Harbor
     then runs the task verifier."""
 
+    # Causes Harbor to discover, serve, and upload agent/trajectory.json as an
+    # ATIF trajectory—the same presentation path used by its Claude Code adapter.
+    SUPPORTS_ATIF: bool = True
+
     # Rendered via build_cli_flags(); toggled with `harbor run --ak psub=true` etc.
     # --ultra/--giga deliberately excluded (plan-mode confirm prompts block headless).
     CLI_FLAGS = [
@@ -527,7 +806,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
 
     @override
     def version(self) -> str | None:
-        return "0.12.1"
+        return MUX_RELEASE_TAG
 
     def _split_model(self) -> tuple[str, str]:
         if not self.model_name or "/" not in self.model_name:
@@ -609,13 +888,17 @@ class MuxSwarmAgent(BaseInstalledAgent):
         )
 
     @override
-    @with_prompt_template
     async def run(
         self,
         instruction: str,
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
+        # Preserve the original task as the first ATIF user step. The Mux process
+        # receives the same rendered prompt it did under @with_prompt_template;
+        # only trajectory presentation uses the unadorned task text.
+        raw_instruction = instruction
+        instruction = self.render_instruction(instruction)
         provider, model = self._split_model()
         endpoint = self._resolve_endpoint(provider)
         api_key = self._resolve_api_key(provider)
@@ -632,40 +915,143 @@ class MuxSwarmAgent(BaseInstalledAgent):
             ),
         )
 
+        # /logs/agent is mounted by Harbor. Follow Mux's existing line-oriented
+        # stdio log from the host side and atomically refresh trajectory.json so
+        # Harbor Viewer can render prose + expandable tool blocks while the trial
+        # is running. This observer never consumes or pipes Mux stdout.
+        builder = _MuxTrajectoryBuilder(raw_instruction, model, self.version() or MUX_RELEASE_TAG)
+        self._mux_trajectory_instruction = raw_instruction
+        self._mux_trajectory_builder = builder
+        self._write_trajectory_snapshot(builder)
+        stop_snapshots = asyncio.Event()
+        snapshotter = asyncio.create_task(
+            self._follow_mux_trajectory(self.logs_dir / "mux-ndjson.log", builder, stop_snapshots)
+        )
+
         cli_flags = self.build_cli_flags()
         extra_flags = f"{cli_flags} " if cli_flags else ""
-
-        # stdin from /dev/null: headless one-shot must never block on input.
-        # The synced NDJSON log is also the authoritative completion contract.
-        await self.exec_as_agent(
-            environment,
-            command=_mux_run_command(instruction, self._agent, extra_flags),
-            env={
-                "MUX_BENCH_API_KEY": api_key,
-                # Minimal task images often lack libicu; without it .NET
-                # FailFasts at startup (exit 134/SIGABRT). Invariant mode
-                # removes the dependency entirely.
-                "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1",
-            },
-        )
+        try:
+            # stdin from /dev/null: headless one-shot must never block on input.
+            # The synced NDJSON log remains the authoritative completion contract.
+            await self.exec_as_agent(
+                environment,
+                command=_mux_run_command(instruction, self._agent, extra_flags),
+                env={
+                    "MUX_BENCH_API_KEY": api_key,
+                    # Minimal task images often lack libicu; without it .NET
+                    # FailFasts at startup (exit 134/SIGABRT). Invariant mode
+                    # removes the dependency entirely.
+                    "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1",
+                },
+            )
+        finally:
+            stop_snapshots.set()
+            # Do not mask a Harbor timeout/cancellation with presentation work.
+            # A final post-run replay below recovers any last line if cancellation
+            # prevents this best-effort join from finishing.
+            try:
+                await asyncio.shield(snapshotter)
+            except asyncio.CancelledError:
+                snapshotter.cancel()
+                raise
+            except Exception:
+                snapshotter.cancel()
+                with contextlib.suppress(Exception):
+                    await snapshotter
+            self._write_trajectory_snapshot(builder)
 
     # Matches mux's end-of-run cumulative usage line, e.g.
     #   {"type":"debug","message":"Total Tokens: 17,955 - Cached Tokens: 17,712"}
     _USAGE_RE = re.compile(r"Total Tokens: ([\d,]+) - Cached Tokens: ([\d,]+)")
 
+    def _write_trajectory_snapshot(self, builder: _MuxTrajectoryBuilder) -> None:
+        """Atomically expose an ATIF snapshot to Harbor Viewer; never raise."""
+        try:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            path = self.logs_dir / MUX_TRAJECTORY_NAME
+            temporary = path.with_suffix(path.suffix + ".tmp")
+            temporary.write_text(format_trajectory_json(builder.trajectory().to_json_dict()), encoding="utf-8")
+            temporary.replace(path)
+        except Exception:
+            pass  # presentation must never affect a benchmark reward
+
+    async def _follow_mux_trajectory(
+        self,
+        log_path: Path,
+        builder: _MuxTrajectoryBuilder,
+        stop: asyncio.Event,
+    ) -> None:
+        """Tail the mounted NDJSON log into bounded, loss-tolerant ATIF snapshots."""
+        offset = 0
+        pending = b""
+        last_snapshot_at = 0.0
+        while True:
+            changed = False
+            try:
+                if log_path.exists():
+                    # Keep offsets in bytes. TextIO's buffered-cookie offsets can
+                    # skip append-only bytes after a partial UTF-8/JSON line when
+                    # the log is on a mounted volume.
+                    with log_path.open("rb") as handle:
+                        handle.seek(offset)
+                        pending += handle.read()
+                        offset = handle.tell()
+                    # A writer can be observed halfway through a JSON line. Retain
+                    # that byte suffix for the next poll rather than discarding it.
+                    complete, separator, pending_suffix = pending.rpartition(b"\n")
+                    if separator:
+                        for raw_line in complete.splitlines():
+                            changed = builder.consume_line(raw_line.decode("utf-8", errors="replace")) or changed
+                        pending = pending_suffix
+                if changed and monotonic() - last_snapshot_at >= MUX_TRAJECTORY_SNAPSHOT_INTERVAL_SECONDS:
+                    self._write_trajectory_snapshot(builder)
+                    last_snapshot_at = monotonic()
+            except Exception:
+                # A transient mounted-file race is safe to ignore; later polls or
+                # the post-run replay will recover every raw event.
+                pass
+
+            if stop.is_set():
+                # One final read has already happened in this iteration. Exit
+                # immediately so trajectory presentation adds no measurable delay
+                # to a completed or cancelled benchmark trial; post-run replay
+                # still reconstructs the complete immutable log.
+                return
+            await asyncio.sleep(0.20)
+
+    def _replay_mux_trajectory(self, log_path: Path) -> _MuxTrajectoryBuilder:
+        builder = _MuxTrajectoryBuilder(
+            getattr(self, "_mux_trajectory_instruction", ""),
+            self._split_model()[1],
+            self.version() or MUX_RELEASE_TAG,
+        )
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    builder.consume_line(line)
+        except Exception:
+            pass
+        return builder
+
     @override
     def populate_context_post_run(self, context: AgentContext) -> None:
-        """Backfill token usage for the Harbor viewer/results from the synced
-        NDJSON log. Mux's stdio path emits one cumulative usage line per turn;
-        the LAST one is the session total. Semantics: 'Total' is the provider's
-        session-cumulative TotalTokenCount snapshot (input+output, incl cache);
-        output tokens are not separately emitted on the stdio path, so
-        n_output_tokens stays None and the raw split lives in metadata."""
+        """Finalize the clean Harbor ATIF trajectory and backfill Mux usage."""
         try:
             logs = sorted(self.logs_dir.rglob("mux-ndjson.log"))
             if not logs:
                 return
-            text = logs[-1].read_text(errors="replace")
+            log_path = logs[-1]
+            # Keep timestamps captured during the live run: Harbor uses them for
+            # the clean relative-duration labels in Trajectory view. The follower
+            # performs one final read after stop is requested, so a normal run's
+            # builder is complete. Replay only after an unusual path where no live
+            # observer was created (for example, post-hoc log collection).
+            builder = getattr(self, "_mux_trajectory_builder", None)
+            if not isinstance(builder, _MuxTrajectoryBuilder):
+                builder = self._replay_mux_trajectory(log_path)
+            self._write_trajectory_snapshot(builder)
+
+            text = log_path.read_text(errors="replace")
             matches = self._USAGE_RE.findall(text)
             if not matches:
                 return
@@ -682,6 +1068,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
                 "mux_final_usage_line": (
                     f"Total Tokens: {matches[-1][0]} - Cached Tokens: {matches[-1][1]}"
                 ),
+                "mux_trajectory": "agent/trajectory.json (ATIF-v1.7)",
             }
         except Exception:
-            pass  # usage backfill is best-effort; never fail the trial for it
+            pass  # trajectory/usage presentation must never fail a trial

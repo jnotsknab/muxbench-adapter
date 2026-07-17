@@ -2,4 +2,5 @@
 *.py text eol=lf
 *.j2 text eol=lf
 *.md text eol=lf
+*.sh text eol=lf
 .gitignore text eol=lf

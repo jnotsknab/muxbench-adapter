@@ -7,6 +7,9 @@ Reproducible Harbor installed-agent adapter for benchmarking Mux-Swarm on Termin
 - `mux_swarm.py` — Harbor `MuxSwarmAgent` adapter.
 - `prompt_template.j2` — benchmark operating guidance.
 - `__init__.py` — package marker.
+- `run_muxbench.sh` — portable, secret-free Linux launcher.
+- `.env.example` — placeholder-only protected runtime environment template.
+- `BENCHMARK_SERVER_SETUP.md` — provider shortlist and Ubuntu bare-metal setup guide.
 
 ## Active benchmark behavior
 
@@ -27,17 +30,24 @@ export MUX_BENCH_API_KEY='...'
 export MUX_BENCH_ENDPOINT='http://host:port/v1'
 ```
 
-Example run shape:
+## Quick launch
+
+Use the tracked launcher from a **local Linux clone**. Keep the real environment file outside Git:
 
 ```bash
-PYTHONPATH=/path/to/adapter \
-harbor run -d terminal-bench/terminal-bench-2-1 \
-  --agent 'muxbench.mux_swarm:MuxSwarmAgent' \
-  -m anthropic/claude-opus-4-8 \
-  --ak endpoint="$MUX_BENCH_ENDPOINT" \
-  --ae MUX_BENCH_API_KEY="$MUX_BENCH_API_KEY" \
-  -n 3 -r 0 --override-cpus 2 --override-memory-mb 6144 -k 5
+install -d -m 700 ~/.config/muxbench
+cp .env.example ~/.config/muxbench/env
+chmod 600 ~/.config/muxbench/env
+# Edit ~/.config/muxbench/env with the actual key and endpoint.
+
+# Nine tasks, one attempt each.
+MUXBENCH_VENV=~/bench/venv MUXBENCH_K=1 ./run_muxbench.sh --n-tasks 9
+
+# Nine tasks, five attempts each (45 trials).
+MUXBENCH_VENV=~/bench/venv ./run_muxbench.sh --n-tasks 9
 ```
+
+See [`BENCHMARK_SERVER_SETUP.md`](BENCHMARK_SERVER_SETUP.md) for server sizing, provider shortlist, Docker setup, and operational guidance.
 
 ## Repository policy
 
