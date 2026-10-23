@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Portable, secret-free launcher for Mux-Swarm Terminal-Bench runs.
+# Portable, secret-free launcher for Mux-Swarm Harbor runs (default dataset: Terminal-Bench 2.1).
 #
 # Run from a LOCAL Linux clone of this repository, not a network mount:
 #   cp .env.example ~/.config/muxbench/env   # then fill in local values
@@ -56,7 +56,7 @@ mkdir -p "$TMPDIR" "$JOBS"
   || { echo "Cannot import muxbench.mux_swarm from $SCRIPT_DIR" >&2; exit 2; }
 
 cat <<EOF
-Mux Terminal-Bench launch configuration:
+Mux Harbor launch configuration:
   dataset: $DATASET
   model: $MODEL
   endpoint: $MUX_BENCH_ENDPOINT
