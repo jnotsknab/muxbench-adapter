@@ -1,6 +1,6 @@
 # MuxBench Adapter
 
-Reproducible Harbor installed-agent adapter for benchmarking Mux-Swarm on Terminal-Bench.
+Reproducible Harbor installed-agent adapter for benchmarking Mux-Swarm on any Harbor dataset (Terminal-Bench, SWE-bench-style, local tasks).
 
 ## Contents
 
@@ -13,13 +13,32 @@ Reproducible Harbor installed-agent adapter for benchmarking Mux-Swarm on Termin
 
 ## Active benchmark behavior
 
-The adapter snapshot currently:
+The adapter:
 
-- runs Mux-Swarm headlessly via `--stdio --goal`;
-- pins the engine artifact to `v0.12.3-alpha` rather than `releases/latest`;
-- tries a Tailscale tarball mirror first, falls back to the pinned GitHub release, and SHA-256 verifies the artifact before extraction;
-- uses a high `maxAutoContinuesPerTurn` limit to prevent headless tasks from stopping on an interactive `continue` prompt;
-- injects an optimized task prompt that verifies the on-disk artifact using the grader's mechanics, not design intent.
+- runs Mux-Swarm headlessly via `--stdio --goal` in the task's own working directory (container cwd = task/image WORKDIR, e.g. `/app`, `/testbed`; override with `--ak workdir=/path`);
+- pins the engine to `v0.16.0-nightly.20261022` (SHA-256 verified). Override with `--ak mux_version=<tag>` (checksum read from that release's `SHA256SUMS`) or `--ak mux_url=<url> --ak mux_sha256=<hex>` for a mirror;
+- installs only missing tools (curl/tar/gzip/python3/pip/git, uv) with whichever package manager the image has: apt-get, apk, dnf or yum;
+- wires task/job MCP servers (`[environment] mcp_servers` / `--mcp`) into Mux;
+- emits an ATIF trajectory (`agent/trajectory.json`) live on mounted environments and from the downloaded log on remote ones;
+- uses a high `maxAutoContinuesPerTurn` so headless turns never stop on an interactive `continue` prompt;
+- injects `prompt_template.j2` (benchmark-neutral operating guidance + the task's real time budget). Opt out with `--ak prompt_template_path=none`.
+
+## Compatibility
+
+| | Status |
+|---|---|
+| Harbor 0.24.x | verified (capabilities API) |
+| Harbor 0.18.x | verified (legacy `SUPPORTS_ATIF` path) |
+| Containers | Linux x86_64 + glibc, root for install |
+| Alpine / musl | unsupported: fails setup with a clear message (Mux ships a glibc build) |
+| arm64 | unsupported until a linux-arm64 Mux build exists |
+| Multi-step tasks | each step runs a fresh Mux session (no resume) |
+
+Smoke test 2026-10-23 (Windows host, Docker Desktop, claude-haiku-5-5 via local CLIProxy): TB2 `fix-git` (workdir `/app/personal-site`) 1.0, SWE-style `/testbed` task 1.0 on Harbor 0.24.0 and 0.18.0, Alpine task rejected at setup.
+
+## Models
+
+`-m provider/model`: the provider picks the OpenAI-compatible endpoint (built-in map, then Harbor's own provider table), the bare model id goes into the bench Swarm.json. For a proxy, use `--ak endpoint=http://host:port/v1` and `--ae MUX_BENCH_API_KEY=...`. From Docker Desktop, a proxy on the host is `http://host.docker.internal:<port>/v1`.
 
 ## Required runtime configuration
 
