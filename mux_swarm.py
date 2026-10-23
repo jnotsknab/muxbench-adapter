@@ -32,6 +32,7 @@ Agent kwargs (harbor --ak):
                         its checksum is read from that release's SHA256SUMS
     --ak mux_url=...    tarball URL override (e.g. a mirror); needs mux_sha256
     --ak mux_sha256=... expected tarball SHA-256
+    --ak effort=high    reasoning effort for every model role: low|medium|high|xhigh|max
 
 NOTE: --ultra and --giga are intentionally NOT exposed: ultra sets ShouldPlan
 (plan mode) and giga's orchestration path raises blocking confirm prompts,
@@ -128,11 +129,15 @@ def _format_time_budget(seconds: float | None) -> str:
         f" {rem_min} minutes" if rem_min else ""
     )
 
-# Keep reasoning configuration explicit and identical for every model-bearing
-# benchmark role. This maps to Microsoft.Extensions.AI ReasoningEffort.High.
-HIGH_REASONING_MODEL_OPTS = {
-    "reasoning": {"effort": "high", "output": "full"},
-}
+# Reasoning configuration is explicit and identical for every model-bearing
+# benchmark role. Default "high" (the Claude API default); --ak effort=<low|medium|
+# high|xhigh|max> overrides it. Mux sends "max" as the raw wire value.
+DEFAULT_EFFORT = "high"
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _model_opts(effort: str) -> dict[str, Any]:
+    return {"reasoning": {"effort": effort, "output": "full"}}
 
 # Dependency-free MCP stdio stub. mux's MCP init gate requires >=1 EXTERNAL
 # server to connect (native-runtime-tools entries are excluded from the count;
@@ -613,9 +618,10 @@ def _bench_config(endpoint: str, workdir: str, task_mcp: dict[str, dict[str, Any
                 }
             ],
             "filesystem": {
-                # sandboxPath == workdir keeps the pre-0.24 /app behavior
-                # (delegation/report scratch lands beside the work).
-                "allowedPaths": list(dict.fromkeys([workdir, "/tmp", MUX_HOME])),
+                # File tools get the task workspace plus /tmp as scratch; the Mux
+                # install dir is not listed (Mux reads its own files regardless).
+                # Mux's config loader always appends its Context dir itself.
+                "allowedPaths": list(dict.fromkeys([workdir, "/tmp"])),
                 "sandboxPath": workdir,
             },
         },
@@ -623,7 +629,7 @@ def _bench_config(endpoint: str, workdir: str, task_mcp: dict[str, dict[str, Any
     )
 
 
-def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None) -> str:
+def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None, effort: str = DEFAULT_EFFORT) -> str:
     """Swarm.json scoped to the bench run. The one-shot --goal --agent path takes
     the model from agents[].model (fallback: orchestrator.model), so every model
     slot points at the bench model to keep routing deterministic."""
@@ -640,7 +646,8 @@ def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None
                 "maxSubTaskRetries": 4,
                 "maxStuckCount": 3,
                 "compactionCharBudget": 12000,
-                "contextInjection": "full",
+                # No BRAIN/MEMORY injection: a benchmark run starts with no memory.
+                "contextInjection": "none",
                 "compactionMaxMessageChars": 5500,
                 "activityTimeoutSeconds": 7200,
                 "maxToolIterationsPerTurn": 10000,
@@ -649,7 +656,7 @@ def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None
             },
             "compactionAgent": {
                 "model": model,
-                "modelOpts": HIGH_REASONING_MODEL_OPTS,
+                "modelOpts": _model_opts(effort),
                 # Context-overflow guard. Opus 4.8 hard-errors at 1,000,000 input
                 # tokens ("prompt is too long"); without a trigger the running
                 # context grows unbounded on output-heavy tasks (video-processing,
@@ -667,20 +674,20 @@ def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None
             # is separate and never enters the agent's main context.
             "visionAgent": {
                 "model": model,
-                "modelOpts": HIGH_REASONING_MODEL_OPTS,
+                "modelOpts": _model_opts(effort),
             },
             "singleAgent": {
                 "name": "MuxAgent",
                 "promptPath": "Prompts/Agents/chat_prompt.md",
                 "model": model,
-                "modelOpts": HIGH_REASONING_MODEL_OPTS,
+                "modelOpts": _model_opts(effort),
                 "mcpServers": ["Filesystem", "Shell", "BenchStub", *(task_mcp_names or [])],
                 "skillPatterns": [],
             },
             "orchestrator": {
                 "promptPath": "Prompts/Agents/orchestrator.md",
                 "model": model,
-                "modelOpts": HIGH_REASONING_MODEL_OPTS,
+                "modelOpts": _model_opts(effort),
             },
             "agents": [
                 {
@@ -688,7 +695,7 @@ def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None
                     "description": "Software engineering and terminal-task execution.",
                     "promptPath": "Prompts/Agents/code_agent.md",
                     "model": model,
-                    "modelOpts": HIGH_REASONING_MODEL_OPTS,
+                    "modelOpts": _model_opts(effort),
                     "mcpServers": ["Filesystem", "Shell", "BenchStub", *(task_mcp_names or [])],
                     "skillPatterns": [],
                     "canDelegate": True,
@@ -758,6 +765,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
         mux_version: str | None = None,
         mux_url: str | None = None,
         mux_sha256: str | None = None,
+        effort: str | None = None,
         **kwargs,
     ):
         # Harbor 0.18.0 passes `agent_timeout_sec` ONLY to the built-in Oracle
@@ -782,6 +790,9 @@ class MuxSwarmAgent(BaseInstalledAgent):
         self._agent = agent
         self._endpoint_override = endpoint
         self._workdir_override = workdir
+        self._effort = (effort or DEFAULT_EFFORT).lower()
+        if self._effort not in EFFORTS:
+            raise ValueError(f"--ak effort must be one of {', '.join(EFFORTS)} (got {effort!r})")
         self._mux_version = mux_version or MUX_DEFAULT_VERSION
         self._mux_url = mux_url or (MUX_RELEASES_URL + self._mux_version + "/" + MUX_ASSET)
         # The default pin carries its checksum; any other version/url resolves
@@ -1036,6 +1047,9 @@ class MuxSwarmAgent(BaseInstalledAgent):
                 f'  if [ "$BIN" != "{MUX_HOME}/MuxSwarm" ]; then '
                 f'    cp -a "$(dirname "$BIN")"/. {MUX_HOME}/; fi && '
                 f"  chmod +x {MUX_HOME}/MuxSwarm; fi && "
+                # Mux always lists its Context dir as allowed; ship it empty so the
+                # agent finds no Mux docs/memory there (BRAIN/MEMORY/DOCS/ONBOARD).
+                f"rm -rf {MUX_HOME}/Context && mkdir -p {MUX_HOME}/Context && "
                 f"cat > {MUX_HOME}/mcp_stub.py << 'MUXSTUBEOF'\n{MCP_STUB}\nMUXSTUBEOF\n"
                 f"cat > {MUX_HOME}/validate_mux_run.py << 'MUXVALEOF'\n{RUN_VALIDATOR}\nMUXVALEOF\n"
                 # mux writes Configs/Sessions/Context relative to its own
@@ -1081,7 +1095,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
         workdir = await self._resolve_workdir(environment)
         task_mcp = _task_mcp_servers(getattr(self, "mcp_servers", None))
         cfg = _bench_config(endpoint, workdir, task_mcp)
-        swarm = _bench_swarm(model, self._agent, list(task_mcp))
+        swarm = _bench_swarm(model, self._agent, list(task_mcp), self._effort)
         await self.exec_as_root(
             environment,
             command=(
