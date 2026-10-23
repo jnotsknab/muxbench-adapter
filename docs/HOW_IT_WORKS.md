@@ -15,7 +15,7 @@ Harbor                          container (task image)
 ```
 
 ## Lifecycle of a trial
-1. **Preflight.** Checks the container is x86_64 and glibc. Alpine/musl images are rejected here with a readable message because the Mux build is glibc-only.
+1. **Preflight.** Checks the container is x86_64. On Alpine/musl images it installs `gcompat` (a glibc compatibility layer) plus `libstdc++` and `libgcc`, because the Mux build targets glibc.
 2. **Install tools.** Installs only what is missing (curl, tar, gzip, python3, pip, git, uv) with whichever package manager exists: apt-get, apk, dnf or yum.
 3. **Install Mux.** Downloads the pinned release tarball (or your `mux_url`), verifies its SHA-256, unpacks it to `/installed-agent/mux`.
 4. **Find the workdir.** Uses `--ak workdir` if given, else the container's own working directory (`pwd`). Terminal-Bench gives `/app`, SWE-bench-style images `/testbed`.
@@ -55,11 +55,11 @@ Smoke tests on 2026-10-23 (Windows host, Docker Desktop, `claude-haiku-5-5` thro
 | Terminal-Bench 2.1 `fix-git` | 0.24.0 | `/app/personal-site` | 1.0 |
 | SWE-style task (git repo, hidden pytest) | 0.24.0 | `/testbed` | 1.0 |
 | same SWE-style task | 0.18.0 | `/testbed` | 1.0 |
-| Alpine task | 0.24.0 | `/work` | rejected at setup (by design) |
+| Alpine 3.20 task (with gcompat) | 0.24.0 | `/work` | 1.0 |
 
 These are plumbing checks (one task each), not benchmark scores.
 
 ## Known limits
 - Token usage is read from Mux's headless usage line and is understated; it will switch to Mux's telemetry once that is fixed on the Mux side.
 - Each step of a multi-step task starts a fresh Mux session.
-- Linux x86_64 glibc only.
+- Linux x86_64 only. Alpine/musl works through gcompat, not a native musl build.

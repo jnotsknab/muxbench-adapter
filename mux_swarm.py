@@ -11,8 +11,8 @@ package manager is detected, and task-supplied MCP servers are wired in.
       --ae MUX_BENCH_API_KEY=$ANTHROPIC_API_KEY \
       -l 1
 
-Container requirements: Linux x86_64 with glibc (Mux ships a glibc linux-x64
-build), root for install, and one of apt-get/dnf/yum/apk if curl, tar, gzip or
+Container requirements: Linux x86_64 (glibc, or musl/Alpine via gcompat), root
+for install, and one of apt-get/dnf/yum/apk if curl, tar, gzip or
 python3 are missing.
 
 Model routing: harbor's -m is provider/model. The provider picks the
@@ -938,10 +938,13 @@ class MuxSwarmAgent(BaseInstalledAgent):
             command=(
                 'arch=$(uname -m); if [ "$arch" != x86_64 ] && [ "$arch" != amd64 ]; then '
                 'echo "mux-swarm needs an x86_64 container (got $arch)" >&2; exit 1; fi; '
-                # musl images (Alpine) cannot load the glibc build: fail setup
-                # with the reason rather than exit 127 from the agent run.
+                # musl images (Alpine): the glibc build needs gcompat (glibc ABI
+                # shim) plus libstdc++/libgcc; ICU is not needed because the run
+                # sets DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1.
                 "if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -i musl >/dev/null; then "
-                "echo 'mux-swarm linux-x64 needs glibc; this image uses musl (Alpine). Unsupported.' >&2; exit 1; fi"
+                "command -v apk >/dev/null 2>&1 || { echo 'musl image without apk: cannot add gcompat for mux-swarm' >&2; exit 1; }; "
+                "apk add --no-cache gcompat libstdc++ libgcc >/dev/null || "
+                "{ echo 'apk add gcompat libstdc++ libgcc failed (needed to run mux-swarm on musl)' >&2; exit 1; }; fi"
             ),
         )
         # Install only what is missing, with whichever package manager the
