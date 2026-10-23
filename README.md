@@ -29,6 +29,7 @@ Results land in `./jobs/<timestamp>/`. Not sure what to run? See [which benchmar
 | understand what happens inside a trial | [How it works](docs/HOW_IT_WORKS.md) |
 | pick benchmarks and a baseline | [Benchmark guide](docs/BENCHMARKS.md) |
 | server sizing for big runs | [Benchmark server setup](BENCHMARK_SERVER_SETUP.md) |
+| keep disk usage flat on long runs | [Disk guard](docs/USAGE.md#keep-disk-usage-flat-disk-guard) |
 | write or change a Harbor agent | [Harbor custom agents](https://docs.harborframework.com/agents/custom-agents) |
 
 ## Options (`--ak key=value`)
@@ -42,6 +43,7 @@ Results land in `./jobs/<timestamp>/`. Not sure what to run? See [which benchmar
 | `agent` | `CodeAgent` | Which Mux agent runs the task |
 | `sub` / `psub` | off | Let the agent delegate to sub-agents (sequential / parallel) |
 | `prompt_template_path` | bundled | Your own prompt template, or `none` to send the task as-is |
+| `effort` | `high` | Reasoning effort for every model role: `low`, `medium`, `high`, `xhigh`, `max` |
 
 Secrets are passed with `--ae MUX_BENCH_API_KEY=...` and never written to job output.
 

@@ -8,6 +8,8 @@ How to run the adapter, point it at a model, read the results and fix common err
 - [Choose a model and endpoint](#choose-a-model-and-endpoint)
 - [Pin or override the Mux version](#pin-or-override-the-mux-version)
 - [Read the results](#read-the-results)
+- [Choose a reasoning effort](#choose-a-reasoning-effort)
+- [Keep disk usage flat (disk guard)](#keep-disk-usage-flat-disk-guard)
 - [Run on your own tasks](#run-on-your-own-tasks)
 - [Troubleshooting](#troubleshooting)
 
@@ -66,6 +68,29 @@ harbor view jobs        # browse trials in the Harbor viewer
 ```
 
 Token counts (input incl. cached, cached, output, per model) come from Mux's own telemetry (`agent/mux-telemetry.jsonl`, one record per model call) and need Mux `v0.16.0-nightly.20261023` or later. `cost_usd` is left empty on purpose: Mux's price table is approximate.
+
+## Choose a reasoning effort
+`--ak effort=<low|medium|high|xhigh|max>` sets the reasoning effort for every model role (default `high`). Match the setting of the numbers you compare against: Anthropic's published Claude results are usually at `max` (check the model's system card), while the Claude API defaults to `high` and Claude Code to `medium`. Higher effort means far more output tokens per task.
+
+## Keep disk usage flat (disk guard)
+Prebuilt task images (SWE-bench Pro: 5-15 GB each) stay on disk after a trial. Add the bundled job plugin to clean up after every trial:
+
+```bash
+harbor run ... --plugin muxbench.disk_guard:DiskGuard --pk min_free_gb=100 --pk max_drift_pct=25
+```
+
+After each trial it removes that trial's base image once no other trial in the job needs it (images that existed before the job are never touched), prunes stopped containers, dangling images, unused networks/volumes and old build cache, then measures free space and logs before/after to `<job>/disk_guard.jsonl`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `min_free_gb` | 30 | Stop the job if available space drops below this |
+| `max_drift_pct` | 10 | Stop the job if available space falls this far below the start-of-job baseline |
+| `warmup_trials` | 3 | Trials before the drift check starts |
+| `abort` | true | `false` = log the trip only |
+| `remove_task_images` | true | Remove each task's base image after its last trial |
+| `build_cache_age` | 24h | Build cache older than this is pruned |
+
+Running trials hold their images, so drift naturally rises with concurrency: give `max_drift_pct` headroom for `-n` × image size. A stopped job keeps its finished trials; resume with `harbor job resume -p <job_dir>`. It works with any agent, not only Mux.
 
 ## Run on your own tasks
 A Harbor task is a folder with `task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`. Scaffold one with `harbor task init`, then:
