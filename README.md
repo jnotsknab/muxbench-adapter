@@ -1,73 +1,67 @@
 # MuxBench Adapter
 
-Reproducible Harbor installed-agent adapter for benchmarking Mux-Swarm on any Harbor dataset (Terminal-Bench, SWE-bench-style, local tasks).
+Run [Mux-Swarm](https://github.com/jnotsknab/mux-swarm) on any [Harbor](https://docs.harborframework.com/) benchmark (Terminal-Bench, SWE-bench-style, your own tasks). One adapter, no per-benchmark code: it reads the working directory, package manager and task settings from the container itself.
 
-## Contents
+## Quick start
 
-- `mux_swarm.py` — Harbor `MuxSwarmAgent` adapter.
-- `prompt_template.j2` — benchmark operating guidance.
-- `__init__.py` — package marker.
-- `run_muxbench.sh` — portable, secret-free Linux launcher.
-- `.env.example` — placeholder-only protected runtime environment template.
-- `BENCHMARK_SERVER_SETUP.md` — provider shortlist and Ubuntu bare-metal setup guide.
+```bash
+# 1. Install Harbor (0.24.x or 0.18.x) and Docker
+uv tool install harbor
 
-## Active benchmark behavior
+# 2. Put the adapter on the Python path
+git clone https://github.com/jnotsknab/muxbench-adapter muxbench
+export PYTHONPATH="$PWD:$PYTHONPATH"
 
-The adapter:
+# 3. Run one task
+harbor run -d terminal-bench/terminal-bench-2-1 -l 1 \
+  --agent muxbench.mux_swarm:MuxSwarmAgent \
+  -m anthropic/claude-opus-5-5 \
+  --ae MUX_BENCH_API_KEY="$ANTHROPIC_API_KEY"
+```
 
-- runs Mux-Swarm headlessly via `--stdio --goal` in the task's own working directory (container cwd = task/image WORKDIR, e.g. `/app`, `/testbed`; override with `--ak workdir=/path`);
-- pins the engine to `v0.16.0-nightly.20261022` (SHA-256 verified). Override with `--ak mux_version=<tag>` (checksum read from that release's `SHA256SUMS`) or `--ak mux_url=<url> --ak mux_sha256=<hex>` for a mirror;
-- installs only missing tools (curl/tar/gzip/python3/pip/git, uv) with whichever package manager the image has: apt-get, apk, dnf or yum;
-- wires task/job MCP servers (`[environment] mcp_servers` / `--mcp`) into Mux;
-- emits an ATIF trajectory (`agent/trajectory.json`) live on mounted environments and from the downloaded log on remote ones;
-- uses a high `maxAutoContinuesPerTurn` so headless turns never stop on an interactive `continue` prompt;
-- injects `prompt_template.j2` (benchmark-neutral operating guidance + the task's real time budget). Opt out with `--ak prompt_template_path=none`.
+Results land in `./jobs/<timestamp>/`. Not sure what to run? See [which benchmarks to target](docs/BENCHMARKS.md).
+
+## Go deeper
+
+| I want to... | Read |
+|---|---|
+| set it up, use a proxy, read results, fix an error | [Usage guide](docs/USAGE.md) |
+| understand what happens inside a trial | [How it works](docs/HOW_IT_WORKS.md) |
+| pick benchmarks and a baseline | [Benchmark guide](docs/BENCHMARKS.md) |
+| server sizing for big runs | [Benchmark server setup](BENCHMARK_SERVER_SETUP.md) |
+| write or change a Harbor agent | [Harbor custom agents](https://docs.harborframework.com/agents/custom-agents) |
+
+## Options (`--ak key=value`)
+
+| Option | Default | What it does |
+|---|---|---|
+| `endpoint` | provider map | OpenAI-compatible base URL for the model |
+| `workdir` | container's working dir | Where Mux works (`/app`, `/testbed`, ...) |
+| `mux_version` | `v0.16.0-nightly.20261022` | Mux release to install; checksum read from that release |
+| `mux_url` + `mux_sha256` | none | Install from your own mirror (both required) |
+| `agent` | `CodeAgent` | Which Mux agent runs the task |
+| `sub` / `psub` | off | Let the agent delegate to sub-agents (sequential / parallel) |
+| `prompt_template_path` | bundled | Your own prompt template, or `none` to send the task as-is |
+
+Secrets are passed with `--ae MUX_BENCH_API_KEY=...` and never written to job output.
 
 ## Compatibility
 
 | | Status |
 |---|---|
-| Harbor 0.24.x | verified (capabilities API) |
-| Harbor 0.18.x | verified (legacy `SUPPORTS_ATIF` path) |
-| Containers | Linux x86_64 + glibc, root for install |
-| Alpine / musl | unsupported: fails setup with a clear message (Mux ships a glibc build) |
-| arm64 | unsupported until a linux-arm64 Mux build exists |
-| Multi-step tasks | each step runs a fresh Mux session (no resume) |
+| Harbor 0.24.x, 0.18.x | verified |
+| Linux x86_64 + glibc containers | supported |
+| Alpine / musl | not supported: setup fails with a clear message |
+| arm64 | not supported until a Mux linux-arm64 build exists |
+| Multi-step tasks | each step starts a fresh Mux session |
 
-Smoke test 2026-10-23 (Windows host, Docker Desktop, claude-haiku-5-5 via local CLIProxy): TB2 `fix-git` (workdir `/app/personal-site`) 1.0, SWE-style `/testbed` task 1.0 on Harbor 0.24.0 and 0.18.0, Alpine task rejected at setup.
+Last smoke test (2026-10-23): Terminal-Bench 2.1 `fix-git` and a SWE-style `/testbed` task both scored 1.0 on Harbor 0.24.0 and 0.18.0. Details in [How it works](docs/HOW_IT_WORKS.md#verification).
 
-## Models
+## Files
 
-`-m provider/model`: the provider picks the OpenAI-compatible endpoint (built-in map, then Harbor's own provider table), the bare model id goes into the bench Swarm.json. For a proxy, use `--ak endpoint=http://host:port/v1` and `--ae MUX_BENCH_API_KEY=...`. From Docker Desktop, a proxy on the host is `http://host.docker.internal:<port>/v1`.
+- `mux_swarm.py`: the Harbor agent (`MuxSwarmAgent`)
+- `prompt_template.j2`: task prompt wrapper (deadline and verification guidance)
+- `run_muxbench.sh` + `.env.example`: launcher that keeps secrets outside the repo
+- `docs/`: guides linked above
 
-## Required runtime configuration
-
-Do not commit secrets. Supply these at run time:
-
-```bash
-export MUX_BENCH_API_KEY='...'
-export MUX_BENCH_ENDPOINT='http://host:port/v1'
-```
-
-## Quick launch
-
-Use the tracked launcher from a **local Linux clone**. Keep the real environment file outside Git:
-
-```bash
-install -d -m 700 ~/.config/muxbench
-cp .env.example ~/.config/muxbench/env
-chmod 600 ~/.config/muxbench/env
-# Edit ~/.config/muxbench/env with the actual key and endpoint.
-
-# Nine tasks, one attempt each.
-MUXBENCH_VENV=~/bench/venv MUXBENCH_K=1 ./run_muxbench.sh --n-tasks 9
-
-# Nine tasks, five attempts each (45 trials).
-MUXBENCH_VENV=~/bench/venv ./run_muxbench.sh --n-tasks 9
-```
-
-See [`BENCHMARK_SERVER_SETUP.md`](BENCHMARK_SERVER_SETUP.md) for server sizing, provider shortlist, Docker setup, and operational guidance.
-
-## Repository policy
-
-This repository intentionally excludes benchmark jobs, logs, caches, tarballs, local environment files, credentials, and historical `.bak.*` snapshots. The active source files are the reproducible adapter snapshot.
+This repo excludes job output, logs, caches, tarballs, credentials and `.bak.*` snapshots.
