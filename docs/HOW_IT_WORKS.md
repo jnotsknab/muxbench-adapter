@@ -60,6 +60,6 @@ Smoke tests on 2026-10-23 (Windows host, Docker Desktop, `claude-haiku-5-5` thro
 These are plumbing checks (one task each), not benchmark scores.
 
 ## Known limits
-- Token usage is read from Mux's headless usage line and is understated; it will switch to Mux's telemetry once that is fixed on the Mux side.
+- Token usage comes from Mux's telemetry file (per model call). With engines older than `v0.16.0-nightly.20261023` those numbers are under-counted; the adapter then falls back to the headless usage line.
 - Each step of a multi-step task starts a fresh Mux session.
 - Linux x86_64 glibc only.

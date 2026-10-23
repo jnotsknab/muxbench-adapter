@@ -37,7 +37,7 @@ Results land in `./jobs/<timestamp>/`. Not sure what to run? See [which benchmar
 |---|---|---|
 | `endpoint` | provider map | OpenAI-compatible base URL for the model |
 | `workdir` | container's working dir | Where Mux works (`/app`, `/testbed`, ...) |
-| `mux_version` | `v0.16.0-nightly.20261022` | Mux release to install; checksum read from that release |
+| `mux_version` | `v0.16.0-nightly.20261023` | Mux release to install; checksum read from that release |
 | `mux_url` + `mux_sha256` | none | Install from your own mirror (both required) |
 | `agent` | `CodeAgent` | Which Mux agent runs the task |
 | `sub` / `psub` | off | Let the agent delegate to sub-agents (sequential / parallel) |

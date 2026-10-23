@@ -65,7 +65,7 @@ Each trial writes to `jobs/<job>/<task>__<id>/`:
 harbor view jobs        # browse trials in the Harbor viewer
 ```
 
-Token counts come from Mux's headless usage line and are **currently understated** (input and output are not split). Treat them as relative, not billing-grade, until the telemetry fix lands.
+Token counts (input incl. cached, cached, output, per model) come from Mux's own telemetry (`agent/mux-telemetry.jsonl`, one record per model call) and need Mux `v0.16.0-nightly.20261023` or later. `cost_usd` is left empty on purpose: Mux's price table is approximate.
 
 ## Run on your own tasks
 A Harbor task is a folder with `task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`. Scaffold one with `harbor task init`, then:

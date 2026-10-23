@@ -68,6 +68,11 @@ from harbor.models.trajectories import (
 )
 from harbor.utils.trajectory_utils import format_trajectory_json
 
+try:  # Harbor >= 0.2x: per-model usage on AgentContext
+    from harbor.models.agent.context import ModelUsage as _ModelUsage
+except ImportError:  # pragma: no cover - Harbor 0.18
+    _ModelUsage = None
+
 try:  # Harbor >= 0.2x declares features via capabilities; SUPPORTS_* is deprecated
     from harbor.agents.capabilities import AgentCapabilities
 except ImportError:  # pragma: no cover - Harbor 0.18
@@ -78,13 +83,14 @@ except ImportError:  # pragma: no cover - Harbor 0.18
 # checksum is then read from that release's SHA256SUMS) or --ak mux_url=<url>
 # plus --ak mux_sha256=<hex> for a mirror. The checksum gates whichever source
 # served the tarball.
-MUX_DEFAULT_VERSION = "v0.16.0-nightly.20261022"
-MUX_DEFAULT_SHA256 = "ac30d9a1b64892a58c011aaf05e711a2092613d42dbd93873a63b6a937e77697"
+MUX_DEFAULT_VERSION = "v0.16.0-nightly.20261023"
+MUX_DEFAULT_SHA256 = "f0d0189490d3bb7c49a65b97a82fad37f139e42f28947d8dc1b48737191868b1"
 MUX_ASSET = "mux-swarm-linux-x64.tar.gz"
 MUX_RELEASES_URL = "https://github.com/jnotsknab/mux-swarm/releases/download/"
 
 MUX_HOME = "/installed-agent/mux"
 MUX_LOG = "/logs/agent/mux-ndjson.log"
+MUX_TELEMETRY = "/logs/agent/mux-telemetry.jsonl"
 
 # Bash retry-with-backoff for transient network operations during install().
 # The 5 no-reward trials in the n=2 baseline (2 NetworkConnectionError, 3
@@ -539,6 +545,29 @@ def _task_mcp_servers(servers: list[Any] | None) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _telemetry_usage(path: Path) -> dict[str, dict[str, int]]:
+    """Sum Mux telemetry usage records per model.
+
+    Each ``kind=usage`` line is one model call's delta. ``in`` includes cached
+    prompt tokens (``tot`` = ``in`` + ``out``), matching Harbor's convention that
+    n_input_tokens includes cache.
+    """
+    per_model: dict[str, dict[str, int]] = {}
+    for raw in path.read_text(errors="replace").splitlines():
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("kind") != "usage":
+            continue
+        m = per_model.setdefault(str(rec.get("model") or "(unknown)"),
+                                 {"in": 0, "out": 0, "cached": 0, "reason": 0, "calls": 0})
+        for k in ("in", "out", "cached", "reason"):
+            m[k] += int(rec.get(k) or 0)
+        m["calls"] += 1
+    return per_model
+
+
 def _harbor_provider(provider: str) -> Any:
     """Harbor's own provider table (>= 0.2x) as a fallback for unmapped providers."""
     try:
@@ -687,6 +716,9 @@ def _mux_run_command(instruction: str, agent: str, extra_flags: str, workdir: st
     return (
         f"set +e; cd {wd} 2>/dev/null || cd /; "
         f"{mux_command} < /dev/null > {MUX_LOG} 2>&1; mux_rc=$?; "
+        # Mux's built-in telemetry sink (per-model-call usage deltas) lives next to
+        # the binary; copy it under /logs/agent so Harbor downloads it.
+        f"cp {MUX_HOME}/Telemetry/metrics-*.jsonl {MUX_TELEMETRY} 2>/dev/null || true; "
         f"python3 {MUX_HOME}/validate_mux_run.py {MUX_LOG}; validator_rc=$?; "
         "if [ $validator_rc -eq 0 ]; then exit 0; fi; "
         f"tail -n 200 {MUX_LOG} >&2 2>/dev/null || true; "
@@ -1194,6 +1226,28 @@ class MuxSwarmAgent(BaseInstalledAgent):
                 builder = self._replay_mux_trajectory(log_path)
             self._write_trajectory_snapshot(builder)
 
+            # Preferred source: Mux's own telemetry (full split incl. output tokens).
+            telemetry = self.logs_dir / Path(MUX_TELEMETRY).name
+            per_model = _telemetry_usage(telemetry) if telemetry.exists() else {}
+            if per_model:
+                totals = {k: sum(m[k] for m in per_model.values()) for k in ("in", "out", "cached", "reason", "calls")}
+                context.n_input_tokens = totals["in"]
+                context.n_cache_tokens = totals["cached"]
+                context.n_output_tokens = totals["out"]
+                if _ModelUsage is not None:
+                    context.model_usage = {
+                        name: _ModelUsage(n_input_tokens=m["in"], n_cache_tokens=m["cached"], n_output_tokens=m["out"])
+                        for name, m in per_model.items()
+                    }
+                context.metadata = (context.metadata or {}) | {
+                    "mux_usage_source": "Telemetry/metrics-*.jsonl (per model call)",
+                    "mux_model_calls": totals["calls"],
+                    "mux_reasoning_tokens": totals["reason"],
+                    "mux_trajectory": "agent/trajectory.json (ATIF-v1.7)",
+                }
+                return
+
+            # Fallback (no telemetry file): the stdio cumulative usage line.
             text = log_path.read_text(errors="replace")
             matches = self._USAGE_RE.findall(text)
             if not matches:
