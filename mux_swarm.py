@@ -1,12 +1,19 @@
 """Harbor installed-agent adapter for mux-swarm.
 
-Runs mux-swarm headlessly inside Terminal-Bench task containers:
+Runs mux-swarm headlessly inside any Harbor task container (Terminal-Bench,
+SWE-bench-style, local tasks, ...). Nothing here is benchmark-specific: the
+working directory is the container's own (image WORKDIR / task workdir), the
+package manager is detected, and task-supplied MCP servers are wired in.
 
     harbor run -d terminal-bench/terminal-bench-2-1 \
       --agent "muxbench.mux_swarm:MuxSwarmAgent" \
       -m anthropic/claude-opus-4-8 \
       --ae MUX_BENCH_API_KEY=$ANTHROPIC_API_KEY \
       -l 1
+
+Container requirements: Linux x86_64 with glibc (Mux ships a glibc linux-x64
+build), root for install, and one of apt-get/dnf/yum/apk if curl, tar, gzip or
+python3 are missing.
 
 Model routing: harbor's -m is provider/model. The provider picks the
 OpenAI-compatible endpoint (mux's chat client is OpenAI-compatible); the bare
@@ -20,6 +27,11 @@ Agent kwargs (harbor --ak):
     --ak sub=true       enable sequential sub-agent delegation (--sub)
     --ak agent=CodeAgent    which Swarm.json agent runs the goal
     --ak endpoint=...   explicit OpenAI-compatible endpoint (overrides provider map)
+    --ak workdir=/path  working directory (default: the container's own cwd)
+    --ak mux_version=vX.Y.Z  engine release tag (default MUX_DEFAULT_VERSION);
+                        its checksum is read from that release's SHA256SUMS
+    --ak mux_url=...    tarball URL override (e.g. a mirror); needs mux_sha256
+    --ak mux_sha256=... expected tarball SHA-256
 
 NOTE: --ultra and --giga are intentionally NOT exposed: ultra sets ShouldPlan
 (plan mode) and giga's orchestration path raises blocking confirm prompts,
@@ -56,20 +68,20 @@ from harbor.models.trajectories import (
 )
 from harbor.utils.trajectory_utils import format_trajectory_json
 
-# Pinned to a fixed release tag (was releases/latest) so every trial in a run
-# gets the IDENTICAL binary - reproducibility + no mid-run drift if a new
-# release publishes. MUX_MIRROR_URL serves the same tarball from the bench
-# filter host over Tailscale (near-instant, no GitHub round-trip / rate limit /
-# network blip in setup); GitHub is the fallback. MUX_TARBALL_SHA256 gates
-# integrity of whichever source served it.
-MUX_RELEASE_TAG = "v0.12.3-alpha"
-MUX_TARBALL_NAME = "mux-swarm-v0.12.3-alpha-linux-x64.tar.gz"
-MUX_TARBALL_SHA256 = "146ba001550695087190f93d64fd15658407f64d659f762b0471ea39563947f0"
-MUX_MIRROR_URL = "http://100.112.94.48:8321/" + MUX_TARBALL_NAME
-RELEASE_URL = (
-    "https://github.com/jnotsknab/mux-swarm/releases/download/"
-    + MUX_RELEASE_TAG + "/mux-swarm-linux-x64.tar.gz"
-)
+try:  # Harbor >= 0.2x declares features via capabilities; SUPPORTS_* is deprecated
+    from harbor.agents.capabilities import AgentCapabilities
+except ImportError:  # pragma: no cover - Harbor 0.18
+    AgentCapabilities = None
+
+# Pinned to a fixed release tag (never releases/latest) so every trial in a run
+# gets the IDENTICAL binary. Override per run with --ak mux_version=<tag> (the
+# checksum is then read from that release's SHA256SUMS) or --ak mux_url=<url>
+# plus --ak mux_sha256=<hex> for a mirror. The checksum gates whichever source
+# served the tarball.
+MUX_DEFAULT_VERSION = "v0.16.0-nightly.20261022"
+MUX_DEFAULT_SHA256 = "ac30d9a1b64892a58c011aaf05e711a2092613d42dbd93873a63b6a937e77697"
+MUX_ASSET = "mux-swarm-linux-x64.tar.gz"
+MUX_RELEASES_URL = "https://github.com/jnotsknab/mux-swarm/releases/download/"
 
 MUX_HOME = "/installed-agent/mux"
 MUX_LOG = "/logs/agent/mux-ndjson.log"
@@ -504,9 +516,41 @@ PROVIDER_KEY_ENV = {
 }
 
 
-def _bench_config(endpoint: str) -> str:
-    """Config.json scoped to the bench container: native tools only, one provider,
-    setupCompleted so the interactive setup gate never fires."""
+def _task_mcp_servers(servers: list[Any] | None) -> dict[str, dict[str, Any]]:
+    """Map Harbor MCPServerConfig entries (task.toml / --mcp) onto Mux mcpServers.
+
+    Mux speaks stdio and HTTP (streamable HTTP with SSE fallback), so both of
+    Harbor's URL transports map to Mux "http".
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for server in servers or []:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", str(getattr(server, "name", "") or "task"))
+        transport = str(getattr(server, "transport", "stdio") or "stdio")
+        if transport == "stdio":
+            entry = {
+                "type": "stdio",
+                "command": server.command,
+                "args": list(getattr(server, "args", None) or []),
+                "enabled": True,
+            }
+        else:
+            entry = {"type": "http", "url": server.url, "enabled": True}
+        out[f"Task_{name}"] = entry
+    return out
+
+
+def _harbor_provider(provider: str) -> Any:
+    """Harbor's own provider table (>= 0.2x) as a fallback for unmapped providers."""
+    try:
+        from harbor.agents.model_connection import PROVIDERS
+    except ImportError:  # pragma: no cover - Harbor 0.18
+        return None
+    return PROVIDERS.get(provider)
+
+
+def _bench_config(endpoint: str, workdir: str, task_mcp: dict[str, dict[str, Any]]) -> str:
+    """Config.json scoped to the bench container: native tools, one provider,
+    any task-supplied MCP servers, setupCompleted so the setup gate never fires."""
     return json.dumps(
         {
             "setupCompleted": True,
@@ -529,6 +573,7 @@ def _bench_config(endpoint: str) -> str:
                     "args": [f"{MUX_HOME}/mcp_stub.py"],
                     "enabled": True,
                 },
+                **task_mcp,
             },
             "llmProviders": [
                 {
@@ -539,15 +584,17 @@ def _bench_config(endpoint: str) -> str:
                 }
             ],
             "filesystem": {
-                "allowedPaths": ["/app", "/tmp", MUX_HOME],
-                "sandboxPath": "/app",
+                # sandboxPath == workdir keeps the pre-0.24 /app behavior
+                # (delegation/report scratch lands beside the work).
+                "allowedPaths": list(dict.fromkeys([workdir, "/tmp", MUX_HOME])),
+                "sandboxPath": workdir,
             },
         },
         indent=2,
     )
 
 
-def _bench_swarm(model: str, agent: str) -> str:
+def _bench_swarm(model: str, agent: str, task_mcp_names: list[str] | None = None) -> str:
     """Swarm.json scoped to the bench run. The one-shot --goal --agent path takes
     the model from agents[].model (fallback: orchestrator.model), so every model
     slot points at the bench model to keep routing deterministic."""
@@ -598,7 +645,7 @@ def _bench_swarm(model: str, agent: str) -> str:
                 "promptPath": "Prompts/Agents/chat_prompt.md",
                 "model": model,
                 "modelOpts": HIGH_REASONING_MODEL_OPTS,
-                "mcpServers": ["Filesystem", "Shell", "BenchStub"],
+                "mcpServers": ["Filesystem", "Shell", "BenchStub", *(task_mcp_names or [])],
                 "skillPatterns": [],
             },
             "orchestrator": {
@@ -613,7 +660,7 @@ def _bench_swarm(model: str, agent: str) -> str:
                     "promptPath": "Prompts/Agents/code_agent.md",
                     "model": model,
                     "modelOpts": HIGH_REASONING_MODEL_OPTS,
-                    "mcpServers": ["Filesystem", "Shell", "BenchStub"],
+                    "mcpServers": ["Filesystem", "Shell", "BenchStub", *(task_mcp_names or [])],
                     "skillPatterns": [],
                     "canDelegate": True,
                 }
@@ -623,21 +670,22 @@ def _bench_swarm(model: str, agent: str) -> str:
     )
 
 
-def _mux_run_command(instruction: str, agent: str, extra_flags: str) -> str:
+def _mux_run_command(instruction: str, agent: str, extra_flags: str, workdir: str) -> str:
     """Build the direct headless command for the natively fixed release."""
+    wd = shlex.quote(workdir)
     mux_command = (
         f"{MUX_HOME}/MuxSwarm "
         "--stdio "
         f"--agent {shlex.quote(agent)} "
         f"{extra_flags}"
         "--mcp-strict false "
-        "--workspace /app "
+        f"--workspace {wd} "
         f"--cfg {MUX_HOME}/BenchConfig.json "
         f"--swarmcfg {MUX_HOME}/BenchSwarm.json "
         f"--goal {shlex.quote(instruction)}"
     )
     return (
-        "set +e; cd /app 2>/dev/null || cd /; "
+        f"set +e; cd {wd} 2>/dev/null || cd /; "
         f"{mux_command} < /dev/null > {MUX_LOG} 2>&1; mux_rc=$?; "
         f"python3 {MUX_HOME}/validate_mux_run.py {MUX_LOG}; validator_rc=$?; "
         "if [ $validator_rc -eq 0 ]; then exit 0; fi; "
@@ -654,8 +702,13 @@ class MuxSwarmAgent(BaseInstalledAgent):
     then runs the task verifier."""
 
     # Causes Harbor to discover, serve, and upload agent/trajectory.json as an
-    # ATIF trajectory—the same presentation path used by its Claude Code adapter.
-    SUPPORTS_ATIF: bool = True
+    # ATIF trajectory, the same presentation path used by its Claude Code adapter.
+    # mcp_servers: task/job MCP servers are registered with Mux (Harbor >= 0.2x
+    # refuses tasks that declare MCP servers without this capability).
+    if AgentCapabilities is not None:
+        capabilities = AgentCapabilities(atif=True, mcp_servers=True)
+    else:  # pragma: no cover - Harbor 0.18
+        SUPPORTS_ATIF: bool = True
 
     # Rendered via build_cli_flags(); toggled with `harbor run --ak psub=true` etc.
     # --ultra/--giga deliberately excluded (plan-mode confirm prompts block headless).
@@ -664,7 +717,17 @@ class MuxSwarmAgent(BaseInstalledAgent):
         CliFlag("sub", cli="--sub", type="bool"),
     ]
 
-    def __init__(self, *args, agent: str = "CodeAgent", endpoint: str | None = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        agent: str = "CodeAgent",
+        endpoint: str | None = None,
+        workdir: str | None = None,
+        mux_version: str | None = None,
+        mux_url: str | None = None,
+        mux_sha256: str | None = None,
+        **kwargs,
+    ):
         # Harbor 0.18.0 passes `agent_timeout_sec` ONLY to the built-in Oracle
         # agent (trial.py _init_agent gates it on AgentName.ORACLE), never to a
         # custom import-path agent, so this pop is virtually always None for us.
@@ -686,6 +749,19 @@ class MuxSwarmAgent(BaseInstalledAgent):
         super().__init__(*args, **kwargs)
         self._agent = agent
         self._endpoint_override = endpoint
+        self._workdir_override = workdir
+        self._mux_version = mux_version or MUX_DEFAULT_VERSION
+        self._mux_url = mux_url or (MUX_RELEASES_URL + self._mux_version + "/" + MUX_ASSET)
+        # The default pin carries its checksum; any other version/url resolves
+        # it from --ak mux_sha256 or the release's SHA256SUMS at install time.
+        if mux_sha256:
+            self._mux_sha256 = mux_sha256.lower()
+        elif not mux_version and not mux_url:
+            self._mux_sha256 = MUX_DEFAULT_SHA256
+        else:
+            self._mux_sha256 = None
+        if mux_url and not mux_sha256:
+            raise ValueError("--ak mux_url requires --ak mux_sha256=<tarball sha256>")
 
     def _resolve_agent_timeout_sec(self) -> float | None:
         """Recover the resolved per-task agent wall-clock ceiling (seconds).
@@ -716,7 +792,8 @@ class MuxSwarmAgent(BaseInstalledAgent):
             agent_cfg = cfg.get("agent", {}) or {}
             name = task.get("name")
             ref = str(task.get("ref", ""))
-            if not name:
+            local = task.get("path")
+            if not name and not local:
                 return None
             digest = ref.split("sha256:", 1)[-1] if ref else ""
 
@@ -724,12 +801,14 @@ class MuxSwarmAgent(BaseInstalledAgent):
             #   <cache>/harbor/tasks/packages/<task.name>/<digest>/task.toml
             # Try the standard cache roots, then glob by digest as a last resort.
             toml_path = None
+            if local and (Path(local) / "task.toml").exists():
+                toml_path = Path(local) / "task.toml"
             roots = []
             xdg = os.environ.get("XDG_CACHE_HOME")
             if xdg:
                 roots.append(Path(xdg))
             roots.append(Path.home() / ".cache")
-            for root in roots:
+            for root in roots if name and toml_path is None else []:
                 cand = root / "harbor" / "tasks" / "packages" / name / digest / "task.toml"
                 if cand.exists():
                     toml_path = cand
@@ -791,9 +870,14 @@ class MuxSwarmAgent(BaseInstalledAgent):
                 time_budget_seconds=(str(int(secs)) if secs else ""),
             )
         except Exception:
-            from harbor.utils.templating import render_prompt_template
+            # Harbor >= 0.2x renders templates in a sandbox that only allows
+            # {{ instruction }}; never fail a trial over prompt presentation.
+            try:
+                from harbor.utils.templating import render_prompt_template
 
-            return render_prompt_template(self._prompt_template_path, instruction)
+                return render_prompt_template(self._prompt_template_path, instruction)
+            except Exception:
+                return instruction
 
     @staticmethod
     @override
@@ -802,11 +886,11 @@ class MuxSwarmAgent(BaseInstalledAgent):
 
     @override
     def get_version_command(self) -> str | None:
-        return None  # no --version flag yet; version pinned below
+        return None  # no --version flag; the pinned release tag is the version
 
     @override
     def version(self) -> str | None:
-        return MUX_RELEASE_TAG
+        return self._mux_version
 
     def _split_model(self) -> tuple[str, str]:
         if not self.model_name or "/" not in self.model_name:
@@ -824,6 +908,8 @@ class MuxSwarmAgent(BaseInstalledAgent):
             return env_ep
         if provider in PROVIDER_ENDPOINTS:
             return PROVIDER_ENDPOINTS[provider]
+        if (spec := _harbor_provider(provider)) is not None and spec.base_url:
+            return spec.base_url
         raise ValueError(
             f"Unknown provider {provider!r}: pass --ak endpoint=<url> or "
             "--ae MUX_BENCH_ENDPOINT=<url>"
@@ -835,57 +921,108 @@ class MuxSwarmAgent(BaseInstalledAgent):
         fallback = PROVIDER_KEY_ENV.get(provider)
         if fallback and (key := self._get_env(fallback)):
             return key
+        if (spec := _harbor_provider(provider)) is not None:
+            for env_name in spec.api_key_envs:
+                if key := self._get_env(env_name):
+                    return key
         raise ValueError(
             f"No API key: pass --ae MUX_BENCH_API_KEY=$KEY (or set {fallback or 'MUX_BENCH_API_KEY'})"
         )
 
     @override
     async def install(self, environment: BaseEnvironment) -> None:
+        # Portable preflight: Mux ships one glibc linux-x64 build, so fail with a
+        # readable reason instead of an exec-format or loader error mid-trial.
+        await self.exec_as_root(
+            environment,
+            command=(
+                'arch=$(uname -m); if [ "$arch" != x86_64 ] && [ "$arch" != amd64 ]; then '
+                'echo "mux-swarm needs an x86_64 container (got $arch)" >&2; exit 1; fi; '
+                "if [ -f /etc/alpine-release ] || ! { ldd --version 2>&1 | grep -iE 'glibc|gnu libc' >/dev/null; }; then "
+                "echo 'warning: no glibc detected (musl/Alpine?); mux-swarm linux-x64 needs glibc' >&2; fi"
+            ),
+        )
+        # Install only what is missing, with whichever package manager the
+        # image has (apt-get/dnf/yum/apk); same tool set as the TB2 baseline
+        # (curl/tar/gzip/python3/pip/git + uv for Mux's Python REPL venv).
         await self.exec_as_root(
             environment,
             command=(
                 MUX_RETRY_SH +
-                "missing=0; "
-                "for cmd in curl tar gzip python3 git; do "
+                "missing=0; for cmd in curl tar gzip python3 git; do "
                 "command -v $cmd >/dev/null 2>&1 || missing=1; done; "
                 "python3 -m pip --version >/dev/null 2>&1 || missing=1; "
                 "if [ $missing -ne 0 ]; then "
+                "if command -v apt-get >/dev/null 2>&1; then "
                 "_retry 4 3 -- apt-get update -qq && "
-                "_retry 4 3 -- apt-get install -y -qq curl ca-certificates tar gzip python3 "
-                "python3-pip git; fi; "
+                "_retry 4 3 -- apt-get install -y -qq curl ca-certificates tar gzip python3 python3-pip git; "
+                "elif command -v apk >/dev/null 2>&1; then "
+                "_retry 4 3 -- apk add --no-cache curl ca-certificates tar gzip python3 py3-pip git bash; "
+                "elif command -v dnf >/dev/null 2>&1; then "
+                "_retry 4 3 -- dnf install -y curl ca-certificates tar gzip python3 python3-pip git; "
+                "elif command -v yum >/dev/null 2>&1; then "
+                "_retry 4 3 -- yum install -y curl ca-certificates tar gzip python3 python3-pip git; "
+                "else echo 'no supported package manager (apt-get/apk/dnf/yum)' >&2; fi; fi; "
+                "for cmd in curl tar gzip python3; do command -v $cmd >/dev/null 2>&1 || "
+                "{ echo \"required tool missing: $cmd\" >&2; exit 1; }; done; "
                 "if ! command -v uv >/dev/null 2>&1; then "
                 "_retry 4 3 -- sh -c 'curl -LsSf https://astral.sh/uv/install.sh | "
-                "env UV_INSTALL_DIR=/usr/local/bin sh'; fi"
+                "env UV_INSTALL_DIR=/usr/local/bin sh' || echo 'uv install failed (REPL falls back to system python)' >&2; fi"
             ),
             env={"DEBIAN_FRONTEND": "noninteractive"},
         )
         # The release tarball is the loose publish dir (MuxSwarm binary +
-        # Configs/Context/Sessions/Prompts/Runtime/Skills). Extract, then
-        # normalize: if the tar has a top-level dir, flatten it so the binary
-        # always lands at MUX_HOME/MuxSwarm.
+        # Configs/Context/Sessions/Prompts/Runtime/Skills) under one top-level
+        # dir. Extract, then flatten so the binary lands at MUX_HOME/MuxSwarm.
+        sha_check = (
+            f'echo "{self._mux_sha256}  /installed-agent/mux.tar.gz" | sha256sum -c - && '
+            if self._mux_sha256
+            else (
+                # No pinned checksum: read it from the release's SHA256SUMS.
+                f"_retry 3 2 -- curl -fsSL {shlex.quote(self._mux_url.rsplit('/', 1)[0] + '/SHA256SUMS')} "
+                "-o /installed-agent/SHA256SUMS && "
+                f"( cd /installed-agent && grep ' {MUX_ASSET}$' SHA256SUMS | "
+                f"sed 's# {MUX_ASSET}$# mux.tar.gz#' | sha256sum -c - ) && "
+            )
+        )
         await self.exec_as_root(
             environment,
             command=(
                 MUX_RETRY_SH +
-                f"mkdir -p {MUX_HOME} /tmp/mux-sandbox && "
+                f"mkdir -p {MUX_HOME} && "
                 f"if [ ! -x {MUX_HOME}/MuxSwarm ]; then "
-                f"  ( _retry 3 2 -- curl -fsSL {MUX_MIRROR_URL} -o /installed-agent/mux.tar.gz "
-                f"    || _retry 4 5 -- curl -fsSL {RELEASE_URL} -o /installed-agent/mux.tar.gz ) && "
-                f'  echo "{MUX_TARBALL_SHA256}  /installed-agent/mux.tar.gz" | sha256sum -c - && '
+                f"  _retry 4 5 -- curl -fsSL {shlex.quote(self._mux_url)} -o /installed-agent/mux.tar.gz && "
+                f"  {sha_check}"
                 f"  tar -xzf /installed-agent/mux.tar.gz -C {MUX_HOME} && "
                 f"  BIN=$(find {MUX_HOME} -maxdepth 3 -type f -name MuxSwarm | head -1) && "
                 f'  [ -n "$BIN" ] || {{ echo "MuxSwarm binary not found in tarball" >&2; exit 1; }} && '
                 f'  if [ "$BIN" != "{MUX_HOME}/MuxSwarm" ]; then '
                 f'    cp -a "$(dirname "$BIN")"/. {MUX_HOME}/; fi && '
                 f"  chmod +x {MUX_HOME}/MuxSwarm; fi && "
-                # task images are minimal: python3 for the stub is installed above
                 f"cat > {MUX_HOME}/mcp_stub.py << 'MUXSTUBEOF'\n{MCP_STUB}\nMUXSTUBEOF\n"
                 f"cat > {MUX_HOME}/validate_mux_run.py << 'MUXVALEOF'\n{RUN_VALIDATOR}\nMUXVALEOF\n"
                 # mux writes Configs/Sessions/Context relative to its own
                 # BaseDirectory, and run() executes as the agent user:
-                f"chmod -R a+rwX {MUX_HOME} /tmp/mux-sandbox"
+                f"chmod -R a+rwX {MUX_HOME}"
             ),
         )
+
+    async def _resolve_workdir(self, environment: BaseEnvironment) -> str:
+        """The task's working directory: --ak workdir, else the container's cwd.
+
+        Harbor execs in the task workdir (task.toml / image WORKDIR), so `pwd`
+        gives /app on Terminal-Bench, /testbed on SWE-bench images, etc.
+        """
+        if self._workdir_override:
+            return self._workdir_override
+        try:
+            result = await environment.exec(command="pwd")
+            cwd = (result.stdout or "").strip().splitlines()[-1].strip() if result.stdout else ""
+            if result.return_code == 0 and cwd.startswith("/") and cwd != "/":
+                return cwd
+        except Exception:
+            pass
+        return "/app"
 
     @override
     async def run(
@@ -904,8 +1041,10 @@ class MuxSwarmAgent(BaseInstalledAgent):
         api_key = self._resolve_api_key(provider)
 
         # Regenerate both bench configs (idempotent; model can differ per trial).
-        cfg = _bench_config(endpoint)
-        swarm = _bench_swarm(model, self._agent)
+        workdir = await self._resolve_workdir(environment)
+        task_mcp = _task_mcp_servers(getattr(self, "mcp_servers", None))
+        cfg = _bench_config(endpoint, workdir, task_mcp)
+        swarm = _bench_swarm(model, self._agent, list(task_mcp))
         await self.exec_as_root(
             environment,
             command=(
@@ -919,7 +1058,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
         # stdio log from the host side and atomically refresh trajectory.json so
         # Harbor Viewer can render prose + expandable tool blocks while the trial
         # is running. This observer never consumes or pipes Mux stdout.
-        builder = _MuxTrajectoryBuilder(raw_instruction, model, self.version() or MUX_RELEASE_TAG)
+        builder = _MuxTrajectoryBuilder(raw_instruction, model, self.version() or MUX_DEFAULT_VERSION)
         self._mux_trajectory_instruction = raw_instruction
         self._mux_trajectory_builder = builder
         self._write_trajectory_snapshot(builder)
@@ -935,7 +1074,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
             # The synced NDJSON log remains the authoritative completion contract.
             await self.exec_as_agent(
                 environment,
-                command=_mux_run_command(instruction, self._agent, extra_flags),
+                command=_mux_run_command(instruction, self._agent, extra_flags, workdir),
                 env={
                     "MUX_BENCH_API_KEY": api_key,
                     # Minimal task images often lack libicu; without it .NET
@@ -1023,7 +1162,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
         builder = _MuxTrajectoryBuilder(
             getattr(self, "_mux_trajectory_instruction", ""),
             self._split_model()[1],
-            self.version() or MUX_RELEASE_TAG,
+            self.version() or MUX_DEFAULT_VERSION,
         )
         try:
             with log_path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -1047,7 +1186,9 @@ class MuxSwarmAgent(BaseInstalledAgent):
             # builder is complete. Replay only after an unusual path where no live
             # observer was created (for example, post-hoc log collection).
             builder = getattr(self, "_mux_trajectory_builder", None)
-            if not isinstance(builder, _MuxTrajectoryBuilder):
+            # Non-mounted environments (cloud/remote) only sync /logs/agent after
+            # the run, so the live follower saw an empty log: replay the download.
+            if not isinstance(builder, _MuxTrajectoryBuilder) or len(builder._steps) <= 1:
                 builder = self._replay_mux_trajectory(log_path)
             self._write_trajectory_snapshot(builder)
 
