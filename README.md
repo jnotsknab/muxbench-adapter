@@ -50,8 +50,8 @@ Secrets are passed with `--ae MUX_BENCH_API_KEY=...` and never written to job ou
 | | Status |
 |---|---|
 | Harbor 0.24.x, 0.18.x | verified |
-| Linux x86_64 + glibc containers | supported |
-| Alpine / musl | not supported: setup fails with a clear message |
+| Linux x86_64 containers (glibc) | supported |
+| Alpine / musl | supported: setup adds `gcompat`, `libstdc++`, `libgcc` with apk |
 | arm64 | not supported until a Mux linux-arm64 build exists |
 | Multi-step tasks | each step starts a fresh Mux session |
 

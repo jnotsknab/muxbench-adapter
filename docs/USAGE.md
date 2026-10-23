@@ -79,11 +79,12 @@ The working directory is whatever the Dockerfile sets with `WORKDIR`. Harbor's o
 ## Troubleshooting
 | Message or symptom | Cause and fix |
 |---|---|
-| `mux-swarm linux-x64 needs glibc; this image uses musl (Alpine)` | The task image is Alpine. Not supported; use a Debian/Ubuntu-based image. |
+| `apk add gcompat libstdc++ libgcc failed` | Alpine image with no network or a broken package mirror during setup. Mux needs those three packages to run on musl. |
+| `musl image without apk` | A musl image that is not Alpine. Install a glibc compatibility layer in the image, or use a glibc-based image. |
 | `mux-swarm needs an x86_64 container` | arm64 image or host. Use an amd64 sandbox. |
 | `--ak mux_url requires --ak mux_sha256` | Add the tarball's SHA-256. |
 | `No API key: pass --ae MUX_BENCH_API_KEY=...` | Set the key, or export the provider's usual variable (e.g. `OPENAI_API_KEY`). |
 | `Unknown provider ...: pass --ak endpoint=...` | Give the endpoint explicitly. |
 | Trial ends with exit 75 and "Mux run validation failed" | Mux started but the provider failed (no turn, zero tokens, or fatal API error). Read the tail of `agent/mux-ndjson.log`. |
 | Proxy returns 401 from inside the container | The key reached the container but the proxy rejected it; check the key and that the proxy listens on an address the container can reach. |
-| `required file not found` / exit 127 when launching Mux | Same cause as the musl error on an older adapter; update the adapter. |
+| `required file not found` / exit 127 when launching Mux | Older adapter on an Alpine image (no compatibility layer); update the adapter. |
