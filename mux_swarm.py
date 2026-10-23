@@ -938,8 +938,10 @@ class MuxSwarmAgent(BaseInstalledAgent):
             command=(
                 'arch=$(uname -m); if [ "$arch" != x86_64 ] && [ "$arch" != amd64 ]; then '
                 'echo "mux-swarm needs an x86_64 container (got $arch)" >&2; exit 1; fi; '
-                "if [ -f /etc/alpine-release ] || ! { ldd --version 2>&1 | grep -iE 'glibc|gnu libc' >/dev/null; }; then "
-                "echo 'warning: no glibc detected (musl/Alpine?); mux-swarm linux-x64 needs glibc' >&2; fi"
+                # musl images (Alpine) cannot load the glibc build: fail setup
+                # with the reason rather than exit 127 from the agent run.
+                "if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -i musl >/dev/null; then "
+                "echo 'mux-swarm linux-x64 needs glibc; this image uses musl (Alpine). Unsupported.' >&2; exit 1; fi"
             ),
         )
         # Install only what is missing, with whichever package manager the
