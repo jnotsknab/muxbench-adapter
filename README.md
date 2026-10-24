@@ -30,6 +30,7 @@ Results land in `./jobs/<timestamp>/`. Not sure what to run? See [which benchmar
 | pick benchmarks and a baseline | [Benchmark guide](docs/BENCHMARKS.md) |
 | server sizing for big runs | [Benchmark server setup](BENCHMARK_SERVER_SETUP.md) |
 | keep disk usage flat on long runs | [Disk guard](docs/USAGE.md#keep-disk-usage-flat-disk-guard) |
+| run with the agent offline except the model (SWE-bench Pro V2) | [Locked network](docs/USAGE.md#locked-network-swe-bench-pro-v2-protocol) |
 | write or change a Harbor agent | [Harbor custom agents](https://docs.harborframework.com/agents/custom-agents) |
 
 ## Options (`--ak key=value`)

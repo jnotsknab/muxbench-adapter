@@ -10,6 +10,7 @@ How to run the adapter, point it at a model, read the results and fix common err
 - [Read the results](#read-the-results)
 - [Choose a reasoning effort](#choose-a-reasoning-effort)
 - [Keep disk usage flat (disk guard)](#keep-disk-usage-flat-disk-guard)
+- [Locked network (SWE-bench Pro V2 protocol)](#locked-network-swe-bench-pro-v2-protocol)
 - [Run on your own tasks](#run-on-your-own-tasks)
 - [Troubleshooting](#troubleshooting)
 
@@ -91,6 +92,29 @@ After each trial it removes that trial's base image once no other trial in the j
 | `build_cache_age` | 24h | Build cache older than this is pruned |
 
 Running trials hold their images, so drift naturally rises with concurrency: give `max_drift_pct` headroom for `-n` × image size. A stopped job keeps its finished trials; resume with `harbor job resume -p <job_dir>`. It works with any agent, not only Mux.
+
+## Locked network (SWE-bench Pro V2 protocol)
+Some datasets require the agent phase to reach only the model endpoint ([SWE-bench Pro V2](https://github.com/scaleapi/SWE-bench_Pro-os/tree/main/v2): `[agent] network_mode = "no-network"` plus `--allow-agent-host <model host>`). Harbor's own Docker egress control needs nftables kernel features that Docker Desktop lacks, so use the bundled sandbox instead:
+
+```bash
+harbor run -p SWE-bench_Pro-os/v2/tasks \
+  -e muxbench.locked_docker:LockedDocker \
+  --ek relays=modelrelay:49317=host.docker.internal:49317 \
+  --allow-agent-host modelrelay \
+  --agent muxbench.mux_swarm:MuxSwarmAgent --ak endpoint=http://modelrelay:49317/v1 ...
+```
+
+During the agent phase the task container sits on a Docker `--internal` network (no route out, no external DNS); a relay container per allowed alias is the only path out. Setup and verifier phases stay public, as the protocol specifies. Each switch is logged to `agent/network_policy.jsonl`.
+
+Then re-grade every captured diff on a pristine image with Scale's own tooling. The adapter writes `agent/model.patch` after each run:
+
+```bash
+PYTHONPATH=SWE-bench_Pro-os/v2/tooling harbor run -p SWE-bench_Pro-os/v2/tasks \
+  -a patch_replay:PatchReplayAgent -m replay --ak source_job=jobs/<job> \
+  -e muxbench.locked_docker:LockedDocker --ek relays=... --allow-agent-host modelrelay --job-name <job>-regrade
+```
+
+Verify the lock before a real run with Scale's network probe (`v2/tooling/probe/make_probe_task.py --kind net`, run with `-a oracle`): every host must report `http=000`. On Windows, clone the dataset with `core.autocrlf=false`; CRLF checkouts break the gold patches. Check against `v2/SHA256SUMS`.
 
 ## Run on your own tasks
 A Harbor task is a folder with `task.toml`, `instruction.md`, `environment/Dockerfile`, `tests/test.sh`. Scaffold one with `harbor task init`, then:
