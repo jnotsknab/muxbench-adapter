@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
@@ -70,6 +71,9 @@ class LockedDocker(DockerEnvironment):
         self._relay_containers: list[str] = []
         self._public_networks: list[str] = []
         self._applied: NetworkMode = NetworkMode.PUBLIC
+        # Unique per environment: session ids are long and get truncated, so two
+        # parallel trials of similar tasks could otherwise share a network/relay.
+        self._lock_id = f"hblock-{uuid.uuid4().hex[:12]}"
 
     @staticmethod
     def type() -> str:  # shown in results/logs
@@ -148,15 +152,15 @@ class LockedDocker(DockerEnvironment):
 
     async def _lock(self, allowed: list[str]) -> None:
         cid = await self._main_container()
-        name = f"hblock-{self.session_id}".lower()[:60]
+        name = self._lock_id
         if self._locked_net is None:
-            await self._docker("network", "create", "--internal", name)
+            await self._docker("network", "create", "--internal", "--label", f"harbor.session={self.session_id}", name)
             self._locked_net = name
         # Relays first, so the alias resolves the moment the agent runs.
         for alias, lport, thost, tport in self._relays:
             if alias not in allowed:
                 continue
-            rname = f"{name}-{alias}"[:63]
+            rname = f"{name}-{alias}"
             if rname in self._relay_containers:
                 continue
             await self._docker("run", "-d", "--rm", "--name", rname,
@@ -172,12 +176,35 @@ class LockedDocker(DockerEnvironment):
                 await self._docker("network", "disconnect", "-f", net, cid)
                 if net not in self._public_networks:
                     self._public_networks.append(net)
+        # Prove the path from the agent's own container before the agent starts.
+        await self._wait_relays_ready([a for a, *_ in self._relays if a in allowed])
         # Relays for hosts no longer allowed are removed (allowlist narrowed).
         for rname in list(self._relay_containers):
             alias = rname.rsplit("-", 1)[-1]
             if alias not in allowed:
                 await self._docker("rm", "-f", rname, check=False)
                 self._relay_containers.remove(rname)
+
+    async def _wait_relays_ready(self, aliases: list[str], timeout: float = 90) -> None:
+        """Block until every allowed relay accepts TCP from the main container.
+
+        Checked from inside the task container itself (bash /dev/tcp, no tools
+        needed), so a missing alias or a relay still starting can never surface
+        as a model connection error during the agent run.
+        """
+        for alias in aliases:
+            port = next(p for a, p, *_ in self._relays if a == alias)
+            probe = f"timeout 3 bash -c 'exec 3<>/dev/tcp/{alias}/{port}' 2>&1 && echo RELAY_OK"
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                result = await self.exec(command=probe, user="root", timeout_sec=10)
+                if "RELAY_OK" in (result.stdout or ""):
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    raise RuntimeError(
+                        f"locked-docker: relay {alias}:{port} unreachable from the task "
+                        f"container after {timeout}s: {(result.stdout or '')[-200:]}")
+                await asyncio.sleep(1)
 
     async def _unlock(self) -> None:
         if self._locked_net is None:

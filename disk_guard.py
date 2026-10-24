@@ -11,7 +11,7 @@ After EACH trial ends (Harbor's own `--delete` cleanup has already run):
    containers and the volumes, but keeps the base image the task's Dockerfile
    starts FROM. Those are 5-15 GB each on SWE-bench Pro. The plugin removes a
    task's base image once no other queued or running trial in the job needs it
-   (images that existed before the job started are never touched), then prunes
+   (task images are removed even when pre-pulled; other images that existed before the job are never touched), then prunes
    stopped containers, dangling images, unused networks and volumes, and build
    cache older than `build_cache_age`.
 2. Measure. "Available" = free space on the host disk that holds Docker's data
@@ -143,6 +143,9 @@ class DiskGuard:
             image = _task_image(config)
             if image:
                 self._image_refs[image] = self._image_refs.get(image, 0) + 1
+        # Task images are this job's to clean up even if they were pre-pulled
+        # before the job started; only unrelated images stay protected.
+        self._preexisting -= set(self._image_refs)
         job.add_hook(TrialEvent.END, self._on_trial_end)
         self._baseline = await self._measure()
         self._write({"event": "baseline", **self._baseline, "settings": self._settings(),
