@@ -1135,6 +1135,7 @@ class MuxSwarmAgent(BaseInstalledAgent):
                 },
             )
         finally:
+            await self._capture_patch(environment, workdir)
             stop_snapshots.set()
             # Do not mask a Harbor timeout/cancellation with presentation work.
             # A final post-run replay below recovers any last line if cancellation
@@ -1149,6 +1150,26 @@ class MuxSwarmAgent(BaseInstalledAgent):
                 with contextlib.suppress(Exception):
                     await snapshotter
             self._write_trajectory_snapshot(builder)
+
+    async def _capture_patch(self, environment: BaseEnvironment, workdir: str) -> None:
+        """Write the agent's git diff to agent/model.patch for fresh-sandbox re-grading.
+
+        Same capture as SWE-bench Pro V2's locked agents (`git add -A; git diff
+        --cached`), so `patch_replay:PatchReplayAgent` can apply it to a pristine
+        image. Best-effort: never masks the trial outcome.
+        """
+        wd = shlex.quote(workdir)
+        command = (
+            "mkdir -p /logs/agent; "
+            f"repo=$(git -C {wd} rev-parse --show-toplevel 2>/dev/null || echo {wd}); "
+            'cd "$repo" && git add -A 2>/dev/null; '
+            "git diff --cached > /logs/agent/model.patch 2>/dev/null; git reset -q 2>/dev/null; "
+            "wc -c < /logs/agent/model.patch; true"
+        )
+        try:
+            await asyncio.shield(environment.exec(command=command, user="root", timeout_sec=300))
+        except BaseException:  # includes cancellation: capture is best-effort
+            pass
 
     # Matches mux's end-of-run cumulative usage line, e.g.
     #   {"type":"debug","message":"Total Tokens: 17,955 - Cached Tokens: 17,712"}
